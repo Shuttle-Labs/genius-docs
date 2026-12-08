@@ -1,0 +1,253 @@
+---
+title: Node.js SDK & CLI
+description: Official @shuttle-labs/genius-trading-client SDK and genius-trading CLI
+---
+
+The official Node.js package (`@shuttle-labs/genius-trading-client`) provides:
+* A **TypeScript / ESM SDK** (`TradingClient`, `OwnerOperationsClient`) with automatic RFC 9421 signing, transparent **2-of-2 trade co-signing**, server-clock synchronization, typed Zod response validation, and safe Aster order submission checkpointing.
+* A **command-line interface** (`genius-trading` / `dist/cli.cjs`) for headless account provisioning, key management, 1-command 2-of-2 automated trading activation, pricing, trade execution, and perpetuals orders.
+* A **zero-dependency MCP server** (`genius-trading-mcp` / `dist/mcp.cjs` and `@shuttle-labs/genius-trading-client/mcp`) so AI agents can trade using a scoped bot key over stdio JSON-RPC 2.0. See [MCP Server for AI Agents](/trading-api/mcp-server).
+
+---
+
+## Installation & Requirements
+
+* **Runtime:** Node.js 24+ and pnpm 11+
+* **OS:** macOS or Linux (on Windows, run inside WSL and store keys under `~` so POSIX `0600` permissions are enforced)
+
+### Build from source
+
+```bash
+cd trading-api/client
+pnpm install --frozen-lockfile
+pnpm build
+export GENIUS_CLI="$PWD/dist/cli.cjs"
+```
+
+### Install the SDK into an external project
+
+Pack a tarball containing the compiled ESM SDK, TypeScript declarations, and the `genius-trading` binary:
+
+```bash
+cd trading-api/client
+pnpm build
+pnpm pack
+# Then in your bot project:
+npm install /path/to/shuttle-labs-genius-trading-client-*.tgz
+```
+
+---
+
+## Environment Variables
+
+| Variable | Required For | Description |
+| --- | --- | --- |
+| `GENIUS_API_ORIGIN` | All commands | Canonical HTTPS origin of your Genius deployment (from **Connect a bot** on the key's page). Local `dev` also permits HTTP loopback (`localhost`, `127.0.0.1`, `[::1]`). |
+| `GENIUS_ENV` | All commands | Signing environment: `prod`, `staging`, `preprod`, or `dev`. |
+| `GENIUS_TRADING_STATE_DIR` | `aster-order` | Optional durable owner-only directory for Aster submission checkpoints (defaults to `~/.local/state/genius-trading/aster-orders`). |
+| Operator provisioning IDs | Headless `owner-*` / `account` commands | Deployment-specific account provisioning identifiers supplied by Genius / your deployment operator for headless account creation. |
+
+---
+
+## Headless Account Creation (CLI)
+
+Autonomous agents can create and manage a Genius account without a browser:
+
+```bash
+umask 077
+mkdir -m 700 -p ~/.genius-agent
+cd ~/.genius-agent
+
+# 1. Generate a deployment-bound secp256k1 owner administrator key
+node "$GENIUS_CLI" owner-keygen owner.json
+
+# 2. Create or recover the Genius account
+node "$GENIUS_CLI" account owner.json
+
+# 3. Read the current Terms of Service and accept by exact SHA-256 digest
+node "$GENIUS_CLI" terms
+node "$GENIUS_CLI" accept-terms owner.json "<reviewed-document-sha256>"
+
+# 4. Print verified funding and grantable wallet addresses
+node "$GENIUS_CLI" wallets owner.json
+```
+
+> **Interrupted signup recovery (exit status `2`):** If `account` is interrupted after saving its local enrollment intent, stop automatic retries and run `node "$GENIUS_CLI" account owner.json` once with the **original `owner.json` and adjacent `.enrollment` file**. Keep both files backed up offline and separate from the bot host.
+
+---
+
+## Bot Key Generation & Enrollment (CLI)
+
+Generate an independent P-256 bot key and enroll a signed scope:
+
+```bash
+# 1. Generate P-256 private key (PKCS#8 PEM) and print compressed public key
+node "$GENIUS_CLI" bot-keygen bot.pem
+
+# 2. Enroll grant.json using owner.json
+node "$GENIUS_CLI" enroll owner.json bot.pem grant.json
+
+# 3. Activate 2-of-2 automated trading for this credential
+node "$GENIUS_CLI" owner-activate-execution owner.json "<credential-id>"
+
+# 4. Inspect all registered credentials and availability
+node "$GENIUS_CLI" list owner.json
+
+# 5. Verify the bot key directly via RFC 9421 signed GET /credential
+node "$GENIUS_CLI" credential bot.pem "<credential-id>"
+
+# 6. Remove co-signed trading from a key (headless) or revoke the key
+node "$GENIUS_CLI" owner-revoke-execution owner.json "<credential-id>"
+node "$GENIUS_CLI" revoke owner.json "<prior-credential-id>"
+```
+
+`list` prints `termsCurrent` along with each credential's stored `status` (`registered` or `revoked`) and live `availability` (`available`, `expired`, `wallet_ineligible`, or `revoked`).
+
+---
+
+## Pricing, Trading & Perpetuals (CLI)
+
+Machine commands require only `GENIUS_API_ORIGIN`, `GENIUS_ENV`, `bot.pem`, and the credential ID—never `owner.json`.
+
+`--sponsorship never|when_needed|always` on `price` and `trade` sets who pays gas (default `when_needed`: Genius pays only when the wallet cannot). A sponsored trade adds a per-network sponsorship fee to the fee. On Solana, Genius's sponsor pays the fees and account rent of orders worth at least US$2 (never for a trade selling native SOL), and the trade's `txHash` is the sponsor's signature. The CLI refuses to approve a sponsorship fee above 10% of the trade; `--max-sponsorship-fee AMOUNT` on `trade` sets a lower limit in base units of the fee asset (the input token, or the output token of a Solana trade whose fee is taken from its output). See [Gas sponsorship](/trading-api/endpoints#gas-sponsorship).
+
+```bash
+# Fetch an indicative spot swap or cross-chain bridge price
+node "$GENIUS_CLI" price bot.pem "<credential-id>" price.json
+
+# Execute an EVM or Solana swap or bridge (automatically completes 2-of-2 co-signing) and poll its status
+node "$GENIUS_CLI" trade bot.pem "<credential-id>" trade.json
+node "$GENIUS_CLI" trade-status bot.pem "<credential-id>" "<operation-id>"
+
+# Choose who pays gas for one price or trade (overrides the file's "sponsorship" field)
+node "$GENIUS_CLI" price bot.pem "<credential-id>" price.json --sponsorship always
+node "$GENIUS_CLI" trade bot.pem "<credential-id>" trade.json --sponsorship never
+
+# Refuse a sponsored trade whose sponsorship fee is above 200000 base units of the fee asset
+node "$GENIUS_CLI" trade bot.pem "<credential-id>" trade.json --max-sponsorship-fee 200000
+
+# Recover an operation ID from a saved idempotency key after a lost response
+node "$GENIUS_CLI" trade-id-by-key bot.pem "<credential-id>" "<saved-idempotency-key>"
+
+# Place an Aster perpetuals LIMIT IOC order and poll reconciliation status
+node "$GENIUS_CLI" aster-order bot.pem "<credential-id>" aster-order.json
+node "$GENIUS_CLI" aster-order-status bot.pem "<credential-id>" "<operation-id>"
+```
+
+### Owner History & Inspection Commands
+
+```bash
+# Paginated chronological trade history (up to 64 records per page, newest first)
+node "$GENIUS_CLI" owner-operations owner.json --history
+node "$GENIUS_CLI" owner-operations owner.json --history "<nextCursor>"
+node "$GENIUS_CLI" owner-operation owner.json "<operation-id>"
+
+# Aster perpetuals enrollment status and order history (up to 25 orders per page)
+node "$GENIUS_CLI" owner-aster-enrollment-info owner.json "<credential-id>" "<lowercase-wallet>" 8453
+node "$GENIUS_CLI" owner-aster-status owner.json "<credential-id>" "<lowercase-wallet>" 8453
+node "$GENIUS_CLI" owner-aster-orders owner.json "<credential-id>" --open
+node "$GENIUS_CLI" owner-aster-order owner.json "<credential-id>" idempotency-key "<idempotency-key>"
+node "$GENIUS_CLI" owner-aster-order owner.json "<credential-id>" operation-id "<operation-id>"
+```
+
+---
+
+## TypeScript / ESM SDK Usage
+
+```ts
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import {
+  ApiError,
+  TradeResponseUnavailable,
+  TradingClient,
+} from "@shuttle-labs/genius-trading-client";
+
+const client = new TradingClient({
+  origin: process.env.GENIUS_API_ORIGIN!,
+  environment: "prod",
+  id: process.env.GENIUS_CREDENTIAL_ID!,
+  privateKey: await readFile("bot.pem", "utf8"),
+});
+
+// 1. Verify active credential and guardrails
+const cred = await client.credential();
+console.log("Credential active until:", cred.expiresAt);
+
+// 2. Get an indicative price (spot swap on Base)
+const price = await client.price({
+  sourceWallet: cred.sources[0].wallet,
+  sourceChain: "8453",
+  destinationWallet: cred.sources[0].wallet,
+  destinationChain: "8453",
+  tokenIn: "native",
+  tokenOut: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+  amountIn: "1000000000000000",
+  slippageBps: 50,
+});
+console.log("Estimated out:", price.amountOut, "Min out:", price.amountOutMin);
+console.log("Sponsored:", price.sponsored, "Sponsorship fee:", price.sponsorshipFee);
+
+// 3. Execute the swap (SDK automatically co-signs Phase 2 and returns the submitted txHash)
+const trade = await client.executeTrade({
+  idempotencyKey: randomUUID(),
+  sourceWallet: cred.sources[0].wallet,
+  sourceChain: "8453",
+  destinationWallet: cred.sources[0].wallet,
+  destinationChain: "8453",
+  tokenIn: "native",
+  tokenOut: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+  amountIn: "1000000000000000",
+  slippageBps: 50,
+  minAmountOut: price.amountOutMin,
+  sponsorship: "when_needed",
+}, { maxSponsorshipFee: "200000" }); // optional: refuse a higher sponsorship fee (fee asset base units)
+// A sponsored EVM trade can come back "awaiting_cosign" with txHash null until its hash is reported:
+// poll getTrade, which asks for the hash. A sponsored Solana trade's txHash is the sponsor's signature.
+console.log("Status:", trade.status, "txHash:", trade.txHash, "sponsored:", trade.sponsored);
+
+// 4. Place an Aster perpetuals order (with durable checkpoint directory)
+const order = await client.placeAsterOrder(
+  {
+    idempotencyKey: randomUUID(),
+    ownerWallet: cred.sources[0].wallet,
+    agentAddress: process.env.ASTER_AGENT_ADDRESS!,
+    sourceChain: "8453",
+    symbol: "BTCUSDT",
+    action: "close_long",
+    quantity: "0.001",
+    limitPrice: "90000",
+    builder: "0x660484b617e2acbe58a54cd78f11db421c54bc48",
+    feeRate: "0.0001",
+  },
+  { stateDirectory: "/var/lib/my-bot/aster-orders" },
+);
+
+if (order.outcome === "unknown" || order.outcome === "previously_attempted") {
+  const status = await client.getAsterOrder(order.operationId);
+  console.log("Reconciled status:", status.status);
+}
+```
+
+### SDK Error Handling & Automatic Clock Sync
+
+* **Clock sync:** `TradingClient` observes the HTTP `Date` header returned by the Genius API and automatically adjusts future request timestamps. If host clock skew triggers a `401` on `credential()` or `price()`, the SDK retries once automatically with a synchronized timestamp and fresh nonce.
+* **`ApiError`:** Thrown for non-2xx responses with `error.status` (HTTP code), `error.code` (typed error string), `error.retryAfterSeconds` (parsed from `Retry-After` on `429`), `error.recovery` (when structured trade recovery guidance is returned), and `error.reason` (on `sponsorship_unavailable`: `unsupported_chain`, `limit_reached`, `wallet_delegation`, `fee_unpriceable`, `fee_too_high`, `below_minimum`, `native_input`, `sponsor_unavailable`, `relay_busy` on a `429` with `retryAfterSeconds`, or another code of the Solana sponsor relay).
+* **Sponsored trades:** `executeTrade()` verifies a sponsored send before approving it (source wallet, chain, deadline at most 10 minutes away, the same per-call checks as unsigned transactions, and the order of its calls: the fee transfer of exactly the disclosed fee first, then at most an allowance reset and a grant to one spender, exactly one swap or bridge call, and at most a reset of that allowance to 0; with readback, Turnkey's recorded parameters must match exactly). It verifies a sponsored Solana transaction (`sponsored_solana`) too: Genius's sponsor of the client's environment as fee payer with its signature still empty, the source wallet as the only other signer, every check of an unsponsored Solana transaction, the sponsor taking part only to pay for the wallet's and the fee collector's accounts (at most 4) and to lend SOL, and the sponsor relay's own accounting: the output account's rent in the fee, and a reclaim equal to what the sponsor lent (`SPL_TOKEN_ACCOUNT_RENT_LAMPORTS` per other token account it opens that the wallet pays back). `sponsorRelayVerdict(unsignedTransaction, { user, tokenAccountRentLamports, allowance?, budgetLamports? })` returns the relay's refusal code for a transaction, or `null`. Accounts a Solana transaction (sponsored or not) loads from address lookup tables are accepted wherever no check needs them, and refused where one does (a transfer's or close's destination, an account the sponsor funds or opens); with readback, Turnkey's recorded transaction must be the step's. It refuses a sponsorship fee above 10% of the trade (`MAX_SPONSORSHIP_FEE_BPS`; of `amountIn`, or of a Solana trade's output when its fee is taken from the output) or above the optional `maxSponsorshipFee` (base units of the fee asset, a decimal string or bigint) passed in `executeTrade(request, { maxSponsorshipFee })`. It refuses a sponsored step when you asked for `"never"`, an unsponsored trade when you asked for `"always"`, and a sponsored trade that sells native SOL. `verifySponsoredCosignStep(step, request, response, nowMs?, { maxSponsorshipFee }?)` and `verifySponsoredSolanaCosignStep(step, request, response, environment, { maxSponsorshipFee }?)` expose the same checks for manual co-signing.
+* **`TradeResponseUnavailable`:** Thrown when a `POST /trades` response is missing or inconclusive. Inspect `error.recovery.next` (`"read_trade"` vs. `"replay_same_request"`) before taking action. See [Errors & Idempotent Recovery](/trading-api/errors).
+
+### Key SDK Methods Reference
+
+| Class | Method | Description |
+| --- | --- | --- |
+| `TradingClient` | `credential(signal?)` | Read the authenticated key's grant (`GET /credential`). |
+| `TradingClient` | `price(request, signal?)` | Fetch an indicative spot or bridge price (`POST /prices`); `request.sponsorship` picks who pays gas. |
+| `TradingClient` | `executeTrade(request, signalOrOptions?)` | Submit a unified swap or bridge (`POST /trades`, with optional `sponsorship`) and transparently co-sign all prepared 2-of-2 steps (`POST /trades/:id/cosign`). Options: `signal`, `timeoutMs`, `maxSponsorshipFee`. |
+| `TradingClient` | `cosignTrade(operationId, approvals, signal?)` | Submit manually inspected co-sign approvals for an `awaiting_cosign` trade (`POST /trades/:id/cosign`). |
+| `TradingClient` | `getTrade(operationId, signal?)` | Poll trade settlement status (`GET /trades/:id`). |
+| `TradingClient` | `findTradeByIdempotencyKey(key, signal?)` | Look up an operation ID by saved idempotency key (`GET /trades/by-idempotency-key/:key`). |
+| `TradingClient` | `placeAsterOrder(request, options?)` | Prepare, verify, checkpoint, and submit an Aster perpetuals LIMIT IOC order. |
+| `TradingClient` | `getAsterOrder(operationId, signal?)` | Poll Aster order reconciliation status (`GET /perps/aster/orders/:id`). |
+| `OwnerOperationsClient` | `listHistory(cursor?, signal?)` | Read paginated owner operation history (64 records/page + open recovery items). |
+| `OwnerOperationsClient` | `listAsterOrders(credId, options?)` | Read paginated Aster order history (25 records/page, optional `state: "open"`). |
+| `OwnerOperationsClient` | `getAsterOrder(credId, lookup)` | Look up an Aster order by `{ operationId }` or `{ idempotencyKey }`. |

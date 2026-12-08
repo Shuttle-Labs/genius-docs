@@ -1,0 +1,612 @@
+---
+title: REST API Reference
+description: Request and response contracts for /credential, /prices, /trades, and /perps/aster/orders
+---
+
+Base path: `/api/trading/v1` on your deployment's public API origin (`GENIUS_API_ORIGIN`).
+
+All bot endpoints below require **RFC 9421 request signatures** (`X-Genius-Environment`, `Signature-Input`, `Signature`, plus `Content-Digest` and `Content-Type: application/json` on `POST` requests). See [Authentication & Request Signing](/trading-api/authentication) for signing details.
+
+All monetary amounts on spot and bridge endpoints are **unsigned integer strings in token base units** (for example, `1000000` for `1.00` USDC on 6-decimal chains, or `1000000000000000` for `0.001` ETH). Perpetuals quantities and prices are canonical positive decimal strings.
+
+---
+
+## Gas sponsorship
+
+`POST /prices` and `POST /trades` take an optional `sponsorship` field that decides who pays the network gas of a spot swap or bridge. It applies to that request only; it is not a key setting.
+
+| Value | Who pays gas |
+| --- | --- |
+| `"never"` | The wallet. |
+| `"when_needed"` (default) | Genius, only when the wallet's native balance cannot cover the trade's native value plus its gas. Otherwise the wallet. |
+| `"always"` | Genius. |
+
+* **Chains:** sponsorship is available on Base (`8453`), BNB Chain (`56`), Arbitrum (`42161`), Robinhood Chain (`4663`) and Solana (`solana`). See [Sponsorship on Solana](#sponsorship-on-solana) for what differs there.
+* **Cost:** a sponsored trade pays a flat per-network sponsorship fee on top of the Genius fee (currently US$0.10 on BNB Chain, US$0.25 on Solana and US$0.50 on the other chains), converted to the fee token at quote time. It is collected in the same fee transfer as the Genius fee and is included in `feeAmount`. `sponsorshipFee` reports the part of `feeAmount` that is the sponsorship fee (`"0"` when the trade is not sponsored).
+* **Fee cap:** the sponsorship fee never exceeds 10% of the trade: of `amountIn`, or, for a Solana trade whose fee is taken from its output, of that output. A trade that would be sponsored at a higher fee (a small trade, since the fee is flat) is refused with `422 sponsorship_unavailable` (`fee_too_high`) on both `POST /prices` and `POST /trades`; trade a larger amount, or fund the wallet's gas and send `"never"`. The SDK and CLI check the same cap, and also take a lower limit of your own (`maxSponsorshipFee`, `--max-sponsorship-fee`).
+* **No silent fallback:** when a trade needs sponsorship (`always`, or `when_needed` with a wallet that cannot pay the gas) and Genius cannot give it, the request fails with `422 sponsorship_unavailable` and a `reason` (see [Error Codes](/trading-api/errors#gas-sponsorship-errors)). Genius never executes it unsponsored instead.
+* **Execution:** on an EVM chain a sponsored trade is one batched transaction (the fee transfer, any token approval, and the swap or bridge call). Your bot approves it as a single co-sign step of kind `sponsored_batch`; Genius's wallet provider then signs and broadcasts it and pays its gas. On Solana it is one transaction whose fee payer is Genius's sponsor, approved as a single co-sign step of kind `sponsored_solana` (see [Sponsored trades](#sponsored-trades)).
+
+### Sponsorship on Solana
+
+Solana trades are sponsored by Genius's sponsor, the same one the Genius app uses: it pays the transaction's network fees, priority fee and the rent of the token accounts the trade opens, and broadcasts the transaction after your bot's approval. Your wallet signs as the second signer and needs no SOL of its own.
+
+| Value | On Solana |
+| --- | --- |
+| `"never"` | The wallet pays fees and rent and Genius's signer broadcasts the transaction, as before. |
+| `"when_needed"` (default) | Sponsored when the wallet's SOL cannot cover the fees and rent of the unsponsored transaction; otherwise the wallet pays. If the trade needs sponsorship and cannot have it, `422 sponsorship_unavailable`. |
+| `"always"` | Sponsored, or `422 sponsorship_unavailable`. |
+
+* **Minimum:** only orders worth at least US$2 are sponsored. A smaller order that needs sponsorship is refused with `below_minimum`.
+* **Fee:** a flat US$0.25, plus the rent of the token account the trade opens for its output when the wallet does not hold one yet (about 0.002 SOL for an SPL token account), so the sponsor gets that rent back. Both are in `sponsorshipFee`, priced in the trade's fee token, and taken from the input, or from the output when the trade's fee is collected from its output (`fees.collection`). Any SOL the sponsor lends the transaction for temporary accounts comes back to it within the same transaction.
+* **Native SOL input is never sponsored:** a trade that sells SOL pays its own fees from the SOL it sells. `"always"` with `tokenIn: "native"` is refused with `native_input`, and so is `"when_needed"` when the wallet holds the SOL it sells but not the fees on top of it.
+* **Transaction ID:** the sponsor's signature is the transaction's ID. `txHash` of a sponsored Solana trade is that signature, not your wallet's.
+* **After co-signing:** Genius's sponsor relay checks the transaction again before it signs and broadcasts it. If it is busy with this wallet, the co-sign call answers `429 sponsorship_unavailable` (`relay_busy`) with `Retry-After`; if it refuses the transaction, `422 sponsorship_unavailable` with the relay's own code as `reason`. Either way that co-sign broadcast nothing, and the trade becomes `expired` once its blockhash has expired and the chain shows it never landed (usually within a few minutes). A co-sign of a trade an earlier co-sign already handed to the relay (a repeat after a lost response, or two at once) never gets these refusals, since the earlier one may still broadcast it: it answers the trade once it is sent, or `409 operation_in_doubt`. After any refusal or `operation_in_doubt`, read the trade (`GET /trades/:id`) before trading again. Send a new trade with a fresh `idempotencyKey` while it shows `awaiting_cosign` after a `relay_busy` or `422` refusal, or once it is `expired`; never while it is `submitted` or `unknown`.
+
+---
+
+## `GET /api/trading/v1/credential`
+
+Inspect the authenticated bot key's active permissions, spending caps, guardrails, and expiration timestamp. Use this endpoint on startup to verify connectivity and inspect the exact scope granted to your bot.
+
+### Response `200 OK`
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "registered",
+  "label": "Base and Arbitrum trading bot",
+  "publicKey": "02a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b2",
+  "expiresAt": "2030-01-01T00:00:00.000Z",
+  "sources": [
+    {
+      "wallet": "0x1111111111111111111111111111111111111111",
+      "chain": "8453",
+      "actions": ["spot", "bridge", "perps"],
+      "limits": [
+        { "asset": "native", "maxAmount": "10000000000000000" },
+        { "asset": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "maxAmount": "500000000" }
+      ],
+      "blockUncappedTokens": false
+    },
+    {
+      "wallet": "0x1111111111111111111111111111111111111111",
+      "chain": "42161",
+      "actions": ["spot", "bridge"],
+      "limits": []
+    }
+  ],
+  "bridgeDestinations": [],
+  "guardrails": {
+    "maxSlippageBps": 100,
+    "maxDeviationBps": 300,
+    "maxTradesPerHour": 60,
+    "perpsMaxLeverage": 200,
+    "ipAllowlist": ["203.0.113.10"]
+  }
+}
+```
+
+### Key Response Fields
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | UUID v4 | Unique credential ID (`keyid` in `Signature-Input`). |
+| `status` | `"registered" \| "revoked"` | Current registration state. |
+| `label` | string | Human-readable key name (1–64 printable ASCII chars). |
+| `publicKey` | string | 33-byte compressed SEC1 P-256 public key in lowercase hex. |
+| `expiresAt` | ISO-8601 UTC | Expiration time with millisecond precision. |
+| `sources` | array | Authorized `(wallet, chain)` spending entries (`1..16`), each with `actions`, optional per-operation `limits` (`0..32`), and optional `blockUncappedTokens` boolean. |
+| `bridgeDestinations` | array | Additional receive-only `(wallet, chain)` bridge destinations (`0..16`). |
+| `guardrails` | object (optional) | Active execution guardrails (`maxSlippageBps`, `maxDeviationBps`, `maxTradesPerHour`, `perpsMaxLeverage`, `ipAllowlist`). |
+
+---
+
+## `POST /api/trading/v1/prices`
+
+Fetch an indicative price estimate for a **spot swap** (`sourceChain === destinationChain`) or a **cross-chain bridge** (`sourceChain !== destinationChain`), including the sponsorship fee when the trade would be sponsored.
+
+* Maximum request body size: **4 KiB**.
+* Rate limits: **2 req/s per credential** and **5 req/s per owner**, in addition to the general credential limit.
+* Identical validated price requests (including the `sponsorship` mode) are coalesced and cached for **2 seconds** to reduce quoting load.
+* Enforces the credential's `sources`, `bridgeDestinations`, `limits`, `blockUncappedTokens`, and `guardrails.maxSlippageBps`.
+
+### Request Body
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `sourceWallet` | string | Yes | Authorized source wallet address (mixed-case EVM accepted; preserve Solana Base58 case). |
+| `sourceChain` | string | Yes | Decimal EVM chain ID (e.g., `"8453"`) or `"solana"`. |
+| `destinationWallet` | string | Yes | Same as `sourceWallet` for spot swaps; any authorized source wallet or `bridgeDestinations` entry on `destinationChain` for bridges. |
+| `destinationChain` | string | Yes | Same as `sourceChain` for spot swaps; a different supported chain for bridges. |
+| `tokenIn` | string | Yes | `"native"` for the chain's gas currency, or the canonical token address/mint. |
+| `tokenOut` | string | Yes | `"native"` for the destination gas currency, or the canonical token address/mint. |
+| `amountIn` | string | Yes | Positive integer string in base units (`^[1-9][0-9]{0,77}$`, unsigned 256-bit). |
+| `slippageBps` | integer | Yes | Slippage tolerance in basis points (`1`–`1500`; must not exceed `guardrails.maxSlippageBps` when set). |
+| `sponsorship` | string | No | `"never"`, `"when_needed"` (default) or `"always"`. See [Gas sponsorship](#gas-sponsorship). |
+
+### Example Request — Spot Swap (Base ETH → USDC)
+
+```json
+{
+  "sourceWallet": "0x1111111111111111111111111111111111111111",
+  "sourceChain": "8453",
+  "destinationWallet": "0x1111111111111111111111111111111111111111",
+  "destinationChain": "8453",
+  "tokenIn": "native",
+  "tokenOut": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+  "amountIn": "1000000000000000",
+  "slippageBps": 50,
+  "sponsorship": "never"
+}
+```
+
+### Example Request — Cross-Chain Bridge (Base USDC → Arbitrum USDC)
+
+```json
+{
+  "sourceWallet": "0x1111111111111111111111111111111111111111",
+  "sourceChain": "8453",
+  "destinationWallet": "0x1111111111111111111111111111111111111111",
+  "destinationChain": "42161",
+  "tokenIn": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+  "tokenOut": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+  "amountIn": "10000000",
+  "slippageBps": 50
+}
+```
+
+### Response `200 OK`
+
+```json
+{
+  "kind": "indicative",
+  "amountIn": "10000000",
+  "amountOut": "9954200",
+  "amountOutMin": "9904429",
+  "feeAmount": "530000",
+  "feeAsset": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+  "feeChain": "8453",
+  "feeBps": 30,
+  "sponsored": true,
+  "sponsorshipFee": "500000"
+}
+```
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `kind` | `"indicative"` | Always `"indicative"`. Execution quotes are obtained at trade time. |
+| `amountIn` | string | Quoted input amount in base units. |
+| `amountOut` | string | Expected output amount in destination token base units. |
+| `amountOutMin` | string | Minimum output after applying `slippageBps`. |
+| `feeAmount` | string | Estimated total fee in base units of `feeAsset`: the Genius fee plus `sponsorshipFee`. |
+| `feeAsset` | string | Asset in which the fee is collected (`"native"` or token address). |
+| `feeChain` | string | Chain where the fee is collected. |
+| `feeBps` | integer | Standard Genius account fee rate in basis points (the sponsorship fee is not a rate and is not included). |
+| `sponsored` | boolean | Whether the trade would be sponsored. Under `when_needed` this reflects the wallet's balance now; `POST /trades` decides again when it executes. |
+| `sponsorshipFee` | string | Sponsorship fee in base units of `feeAsset`, already included in `feeAmount`; `"0"` when not sponsored. |
+
+---
+
+## `POST /api/trading/v1/trades`
+
+Initiate an automated **spot swap** or **cross-chain bridge** on EVM or Solana using Genius's **2-of-2 co-signed security model** (both your API key and Genius must approve every trade — neither can move funds alone).
+
+* **Spot swap (`sourceChain === destinationChain`):** Requires `spot` permission on `(sourceWallet, sourceChain)` and `destinationWallet === sourceWallet`. Automatically routed across Genius's supported liquidity aggregators with your standard Genius account fee tier.
+* **Cross-chain bridge (`sourceChain !== destinationChain`):** Requires `bridge` permission on `(sourceWallet, sourceChain)`, and `(destinationWallet, destinationChain)` must appear in the credential's `sources` or `bridgeDestinations`. Automatically routed across Genius's supported cross-chain bridges with your standard Genius account fee tier.
+* Requires **Automated trading** to be active on the key (activated automatically when creating the key in the UI, or via `genius-trading owner-activate-execution` for headless setup).
+* Maximum request body size: **4 KiB**.
+* Subject to `guardrails.maxTradesPerHour` (sliding 1-hour window; pre-release refusals and idempotent replays do not consume budget).
+* Gas: chosen per request with `sponsorship` (default `"when_needed"`). See [Gas sponsorship](#gas-sponsorship).
+
+> **Automatic vs. manual 2-step co-signing:** When you call `client.executeTrade()` in the Node.js SDK or run `genius-trading trade` in the CLI, the client transparently handles `202 awaiting_cosign`, decodes and verifies every prepared `unsignedTransaction` or `sponsoredSend` client-side (with direct activity readback verification enabled automatically when `turnkeyApiBaseUrl` is configured on `TradingClient`, or explicitly via `verifyActivity: true`), signs each approval locally with your bot key, submits `POST /api/trading/v1/trades/:id/cosign`, and returns the resulting operation. Custom HTTP clients should implement both steps and verify each step before signing approvals (see [Co-Signing Trade Approvals](/trading-api/authentication#co-signing-trade-approvals-2-of-2-execution)).
+
+### Request Body
+
+The trade request uses the same flat structure as `POST /api/trading/v1/prices`, plus a required `idempotencyKey` and an optional `minAmountOut` floor:
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `idempotencyKey` | UUID v4 | Yes | Client-generated unique key for this economic trade. Persist before sending; reuse the exact same key and payload only when explicitly recovering the same trade. |
+| `sourceWallet` | string | Yes | Authorized source wallet address (mixed-case EVM accepted; preserve Solana Base58 case). |
+| `sourceChain` | string | Yes | Source chain identifier (decimal EVM chain ID or `"solana"`). |
+| `destinationWallet` | string | Yes | Same wallet for `spot`; approved destination wallet for `bridge`. |
+| `destinationChain` | string | Yes | Destination chain identifier. |
+| `tokenIn` | string | Yes | `"native"` or canonical input token address/mint. |
+| `tokenOut` | string | Yes | `"native"` or canonical output token address/mint. |
+| `amountIn` | string | Yes | Gross input amount in base units (`^[1-9][0-9]{0,77}$`). Must fit any configured per-operation cap for `tokenIn`. |
+| `slippageBps` | integer | Yes | Slippage tolerance in basis points (`1`–`1500`; must not exceed `guardrails.maxSlippageBps` when set). |
+| `minAmountOut` | string | No | Optional minimum acceptable destination amount in base units (`^[1-9][0-9]*$`). Execution fails if no route meets this floor. |
+| `sponsorship` | string | No | `"never"`, `"when_needed"` (default) or `"always"`. See [Gas sponsorship](#gas-sponsorship). |
+
+### Example Request — Spot Swap (Base ETH → USDC)
+
+```json
+{
+  "idempotencyKey": "c2f4f4b1-8b3d-4c8d-9f1a-7a3e6b2d1c04",
+  "sourceWallet": "0x1111111111111111111111111111111111111111",
+  "sourceChain": "8453",
+  "destinationWallet": "0x1111111111111111111111111111111111111111",
+  "destinationChain": "8453",
+  "tokenIn": "native",
+  "tokenOut": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+  "amountIn": "1000000000000000",
+  "slippageBps": 50,
+  "minAmountOut": "2950000"
+}
+```
+
+### Example Request — Cross-Chain Bridge (Base USDC → Arbitrum USDC)
+
+```json
+{
+  "idempotencyKey": "9e8d7c6b-5a4f-4321-89ab-cdef01234567",
+  "sourceWallet": "0x1111111111111111111111111111111111111111",
+  "sourceChain": "8453",
+  "destinationWallet": "0x1111111111111111111111111111111111111111",
+  "destinationChain": "42161",
+  "tokenIn": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+  "tokenOut": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+  "amountIn": "10000000",
+  "slippageBps": 50,
+  "minAmountOut": "9900000"
+}
+```
+
+### Response `202 Accepted` (`awaiting_cosign`)
+
+On a new trade, Genius quotes and simulates the route, applies Genius's first approval in the 2-of-2 quorum, and returns `202 Accepted` with the steps your bot key must co-sign:
+
+```json
+{
+  "id": "a1b2c3d4-e5f6-47a8-9b0c-1d2e3f4a5b6c",
+  "credentialId": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "awaiting_cosign",
+  "intent": {
+    "action": "bridge",
+    "sourceWallet": "0x1111111111111111111111111111111111111111",
+    "sourceChain": "8453",
+    "destinationWallet": "0x1111111111111111111111111111111111111111",
+    "destinationChain": "42161",
+    "tokenIn": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "tokenOut": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+    "amountIn": "10000000",
+    "minimumAmountOut": "9900000",
+    "maxFeeBps": 30,
+    "maxFeeAmount": "30000",
+    "feeAsset": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "maxNativeValue": "1000000000000000"
+  },
+  "createdAt": "2026-06-15T12:00:00.000Z",
+  "expiresAt": "2026-06-15T12:02:00.000Z",
+  "quoteId": "f9e8d7c6-b5a4-4321-8765-43210fedcba9",
+  "txHash": null,
+  "excludedProviders": [],
+  "organizationId": "3c4d5e6f-7a8b-49c0-9d1e-2f3a4b5c6d7e",
+  "provider": "Relay",
+  "fees": {
+    "feeBps": 30,
+    "feeAmount": "30000",
+    "feeAsset": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "feeChain": "8453",
+    "collection": "input",
+    "sponsored": false,
+    "sponsorshipFee": "0"
+  },
+  "sponsored": false,
+  "sponsorshipFee": "0",
+  "cosignSteps": [
+    {
+      "stepIndex": 0,
+      "stepKind": "approve",
+      "activityId": "11111111-2222-4333-8444-555555555555",
+      "fingerprint": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "unsignedTransaction": "0x02f8..."
+    },
+    {
+      "stepIndex": 1,
+      "stepKind": "action",
+      "activityId": "66666666-7777-4888-8999-aaaaaaaaaaaa",
+      "fingerprint": "sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+      "unsignedTransaction": "0x02f8..."
+    }
+  ]
+}
+```
+
+Replaying an unchanged request returns `202 Accepted` while the trade is still awaiting co-signing, or `200 OK` with the existing operation record directly once it has been co-signed and submitted.
+
+### Sponsored trades
+
+When the trade is sponsored, `sponsored` is `true`, `fees.feeAmount` includes the sponsorship fee, and `cosignSteps` holds exactly one step. On an EVM chain it is of kind `sponsored_batch` and carries `sponsoredSend` (the parameters of the one sponsored transaction) instead of `unsignedTransaction`:
+
+```json
+{
+  "status": "awaiting_cosign",
+  "fees": {
+    "feeBps": 30,
+    "feeAmount": "530000",
+    "feeAsset": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "feeChain": "8453",
+    "collection": "input",
+    "sponsored": true,
+    "sponsorshipFee": "500000"
+  },
+  "sponsored": true,
+  "sponsorshipFee": "500000",
+  "cosignSteps": [
+    {
+      "stepIndex": 0,
+      "stepKind": "sponsored_batch",
+      "activityId": "11111111-2222-4333-8444-555555555555",
+      "fingerprint": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "sponsoredSend": {
+        "caip2": "eip155:8453",
+        "from": "0x1111111111111111111111111111111111111111",
+        "calls": [
+          { "to": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "value": "0", "data": "0xa9059cbb..." },
+          { "to": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "value": "0", "data": "0x095ea7b3..." },
+          { "to": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "value": "0", "data": "0x095ea7b3..." },
+          { "to": "0x4cd00e387622c35bddb9b4c962c136462338bc31", "value": "0", "data": "0x..." },
+          { "to": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "value": "0", "data": "0x095ea7b3..." }
+        ],
+        "deadline": "1781524920",
+        "gasStationNonce": "7"
+      }
+    }
+  ]
+}
+```
+
+| `sponsoredSend` field | Description |
+| --- | --- |
+| `caip2` | Source chain as `eip155:<chainId>`. |
+| `from` | Source wallet (EIP-55 checksummed). |
+| `calls` | The calls in execution order: `to`, `value` (decimal wei) and `data` (lowercase `0x` hex). Always the fee transfer first, then for an ERC-20 input an allowance reset and the approval, then the one swap or bridge call, then for an ERC-20 input a final allowance reset (at most 5 calls). |
+| `deadline` | Unix time in seconds after which the transaction can no longer execute (at most 90 seconds after preparation, and never after the quote expires). |
+| `gasStationNonce` | Replay-protection nonce of the wallet's gas station delegation. |
+
+Approve it like any other step: one approval with the step's `fingerprint`. Check it first: `from` is your source wallet, `caip2` is your source chain, every call passes the same checks as an unsigned transaction's `to`, `value` and `data`, the calls come in the order above with the first paying exactly the disclosed `fees.feeAmount`, the sponsorship fee is at most 10% of `amountIn`, and `deadline` is in the future and at most 10 minutes away (see [Verifying a Sponsored Send](/trading-api/authentication#verifying-a-sponsored-send)).
+
+A sponsored Solana trade has one step of kind `sponsored_solana`. It carries the `unsignedTransaction` your wallet signs, as an unsponsored Solana step does, and `sponsor`, the public key of Genius's sponsor, which pays as the transaction's fee payer:
+
+```json
+{
+  "stepIndex": 0,
+  "stepKind": "sponsored_solana",
+  "activityId": "22222222-3333-4444-8555-666666666666",
+  "fingerprint": "sha256:3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7",
+  "unsignedTransaction": "02000000...",
+  "sponsor": "AdcWTm4AUKP3tEZeQr6cC6Vz5zN3o7TSve5m9nDy7w42"
+}
+```
+
+Approve it with one approval of its `fingerprint`. Check it first: `sponsor` and the transaction's first account key are Genius's sponsor for your environment, the second key is your source wallet, the transaction requires exactly these two signatures and the sponsor's is still empty, every instruction passes the checks of an unsponsored Solana transaction, the sponsor takes part only as it may and is paid back exactly what it lends, and the sponsorship fee is within the cap (see [Verifying a Sponsored Solana Transaction](/trading-api/authentication#verifying-a-sponsored-solana-transaction)).
+
+---
+
+## `POST /api/trading/v1/trades/:id/cosign`
+
+Submit your bot key's co-sign approval(s) for every step returned in `202 awaiting_cosign` to complete 2-of-2 authorization and broadcast the transaction(s).
+
+* `:id` must be the UUID v4 operation ID returned by `POST /api/trading/v1/trades`.
+* Signed with standard RFC 9421 `POST` headers (`Content-Digest` included).
+* See [Co-Signing Trade Approvals](/trading-api/authentication#co-signing-trade-approvals-2-of-2-execution) for exact `body` and `stamp` construction in Node.js and Python.
+
+### Request Body
+
+```json
+{
+  "approvals": [
+    {
+      "stepIndex": 0,
+      "activityId": "11111111-2222-4333-8444-555555555555",
+      "body": "{\"type\":\"ACTIVITY_TYPE_APPROVE_ACTIVITY\",\"timestampMs\":\"1760000000123\",\"organizationId\":\"3c4d5e6f-7a8b-49c0-9d1e-2f3a4b5c6d7e\",\"parameters\":{\"fingerprint\":\"sha256:9f86...\"}}",
+      "stamp": "<base64url-p256-der-approval-stamp>"
+    }
+  ]
+}
+```
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `approvals` | array (`1..4`) | Yes | One approval object per prepared step in `cosignSteps`. |
+| `approvals[].stepIndex` | integer (`>= 0`) | Yes | Matching zero-based `stepIndex` from `cosignSteps`. |
+| `approvals[].activityId` | string | Yes | Matching `activityId` from `cosignSteps`. |
+| `approvals[].body` | string | Yes | Exact serialized `ACTIVITY_TYPE_APPROVE_ACTIVITY` JSON string signed by your bot key. |
+| `approvals[].stamp` | string | Yes | Base64url-encoded P-256 ASN.1 DER approval stamp (`^[A-Za-z0-9_-]{1,4096}$`). |
+
+### Response `200 OK`
+
+```json
+{
+  "id": "a1b2c3d4-e5f6-47a8-9b0c-1d2e3f4a5b6c",
+  "credentialId": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "submitted",
+  "intent": {
+    "action": "bridge",
+    "sourceWallet": "0x1111111111111111111111111111111111111111",
+    "sourceChain": "8453",
+    "destinationWallet": "0x1111111111111111111111111111111111111111",
+    "destinationChain": "42161",
+    "tokenIn": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "tokenOut": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+    "amountIn": "10000000",
+    "minimumAmountOut": "9900000",
+    "maxFeeBps": 30,
+    "maxFeeAmount": "30000",
+    "feeAsset": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+    "maxNativeValue": "1000000000000000"
+  },
+  "createdAt": "2026-06-15T12:00:00.000Z",
+  "expiresAt": "2026-06-15T12:02:00.000Z",
+  "quoteId": "f9e8d7c6-b5a4-4321-8765-43210fedcba9",
+  "txHash": "0x4e7c9f2a1b3d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f",
+  "excludedProviders": []
+}
+```
+
+> **Transaction hash format:** `txHash` is a `0x`-prefixed 64-hex-character hash on EVM networks, or a Base58 transaction signature (`64`–`90` characters) on Solana. For a sponsored Solana trade it is the sponsor's signature, which is the transaction's ID.
+
+> **Sponsored Solana trades:** after your approval Genius's sponsor relay signs the transaction as fee payer and broadcasts it, and the co-sign call returns the trade `submitted` with the sponsor's signature as `txHash`. If the relay cannot tell whether the broadcast reached the network, or reports that the transaction failed, the trade comes back `unknown` with that `txHash`, and Genius settles it from the chain. If the relay refuses before broadcasting, the co-sign call fails with `sponsorship_unavailable`: `429` with `reason: "relay_busy"` and `Retry-After` when it is busy with your wallet, or `422` with the relay's refusal code as `reason`. That co-sign broadcast nothing; the trade becomes `expired` once its blockhash has expired and the chain shows it never landed. A co-sign repeated after an earlier one reached the relay, or sent alongside it, answers the trade once it is sent, or `409 operation_in_doubt` until then; so does a co-sign after `expiresAt` of a trade the relay may have sent. Read the trade (`GET /trades/:id`) after any refusal or `operation_in_doubt` before trading again.
+
+> **Sponsored EVM trades:** the wallet provider broadcasts a sponsored transaction after your approval and reports its hash afterwards, usually within seconds. If it has not reported the hash when the co-sign call returns, the trade stays `status: "awaiting_cosign"` with `txHash: null`: its transaction may or may not have run, and the trade can stay like this for as long as that is uncertain. Genius keeps following it in the background, whether or not anyone reads the trade, and records the hash as soon as the wallet provider reports it; the trade then shows it with `status: "submitted"` (or `"unknown"` until the transaction's receipt is seen). `GET /trades/:id` also asks for the hash on each read, so polling can show it sooner. Genius keeps following the trade past its `expiresAt` and after the key is revoked or automated trading is turned off. It becomes `expired` only when the chain proves the transaction never ran and can no longer run: its `deadline` (at most 90 seconds after preparation) has passed and the wallet's sponsored-transaction nonce was never used. It is never expired just because time passed, nor because the wallet provider reported a failure that the chain does not confirm. Until it settles it counts as an open trade, and a later sponsored trade from the same wallet on the same chain can be refused with `409 nonce_pending`. Do not submit the trade again. Repeating the co-sign call, for example after a lost response, is safe: the sponsored transaction runs at most once.
+
+The trade object also carries `sponsored` (boolean) and `sponsorshipFee` (base units of the fee asset, already included in the fee; `"0"` when not sponsored).
+
+### Trade Operation Statuses
+
+| Status | Meaning |
+| --- | --- |
+| `authorized` / `claimed` | Admission recorded; quote preparation is in progress. Poll `GET /trades/:id`. |
+| `awaiting_cosign` | Genius has prepared and approved the route and is waiting for your bot's co-sign submission at `POST /trades/:id/cosign`. A sponsored EVM trade also stays here, with `txHash: null`, after co-signing while its transaction's outcome is uncertain: Genius keeps following it until the wallet provider reports its hash or the chain proves it never ran. `GET /trades/:id` shows the result. A sponsored Solana trade also stays here after co-signing until the relay's broadcast is recorded, or, when the relay refused it or its answer was lost, until the chain shows its blockhash expired without it landing. |
+| `submitted` | Source transaction broadcast (`txHash` is present); awaiting final settlement. A cross-chain bridge stays `submitted` after its provider reports it failed, since the provider may still refund it (see below). |
+| `succeeded` | Trade settled and confirmed. |
+| `failed` | Source transaction reverted or execution failed cleanly. A bridge its provider reported failed becomes `failed` only if no refund is proven within 24 hours of the first failure report. |
+| `unknown` | Source transaction broadcast (`txHash` is present) but its outcome cannot be confirmed automatically yet; monitor `txHash` and poll `GET /trades/:id`. |
+| `refunded` | An unfilled cross-chain bridge was cancelled and refunded to the source wallet, in the source token on the source chain, as the chain proves. |
+| `revoked` / `expired` | Permission was revoked or the execution quote expired before settlement. A sponsored EVM trade is `expired` only when the chain proves its transaction never ran and can no longer run, never just because time passed, whether or not it was co-signed through Genius. A sponsored Solana trade that was never broadcast is `expired` once its blockhash expires; one that was broadcast and never landed before then is `failed`. |
+
+**Bridges after a provider failure.** A refund can follow a failed bridge, so a bridge whose provider (Relay or LI.FI) reports it failed stays `submitted` while Genius keeps asking. It becomes `refunded` as soon as the refund is proven on the source chain, and `failed` once 24 hours have passed since the provider first reported the failure with no refund proven. A bridge the provider completed in a token other than the one requested (LI.FI `PARTIAL`), or refunded anywhere other than the source wallet's source token on the source chain, also stays `submitted`: no wait settles it, and after 24 hours Genius flags it to its operations team for manual resolution.
+
+---
+
+## `GET /api/trading/v1/trades/:id`
+
+Read execution and settlement status for a trade submitted by the authenticated credential.
+
+* `:id` must be a version 4 UUID with **no query parameters** (not even a trailing `?`).
+* A revoked but **unexpired** credential retains read-only access to its own historical trades.
+
+### Response `200 OK`
+
+Returns the same trade operation object schema as `POST /api/trading/v1/trades` with its latest `status` and `txHash`.
+
+For a sponsored EVM trade that is `awaiting_cosign` with `txHash: null` after co-signing, the read also asks the wallet provider for the transaction hash, waiting a few seconds at most. A hash it reports is recorded and returned (`submitted`, or `unknown` until the receipt is seen). A read within a few seconds of an earlier ask does not ask again, and it and a read whose ask fails return the trade as last recorded; poll every few seconds. Reads only speed this up: Genius follows the trade in the background whether or not you read it, so it settles even if your bot stops polling. `GET /trades/by-idempotency-key/:key` returns only the `operationId`; follow it with this read.
+
+---
+
+## `GET /api/trading/v1/trades/by-idempotency-key/:key`
+
+Recover the `operationId` associated with an earlier `idempotencyKey` when the original `POST /trades` response was lost due to a timeout or network drop.
+
+* `:key` must be the exact UUID v4 `idempotencyKey` sent in the original trade request, with no query parameters.
+* Read-only: never submits a transaction or contacts a liquidity venue.
+* Works even if trading is temporarily paused or the credential has been revoked (while unexpired).
+
+### Response `200 OK`
+
+```json
+{
+  "credentialId": "550e8400-e29b-41d4-a716-446655440000",
+  "idempotencyKey": "9e8d7c6b-5a4f-4321-89ab-cdef01234567",
+  "operationId": "a1b2c3d4-e5f6-47a8-9b0c-1d2e3f4a5b6c"
+}
+```
+
+After retrieving `operationId`, call `GET /api/trading/v1/trades/:id` and compare the returned `intent` with your saved request before making any follow-up trading decision.
+
+---
+
+## `POST /api/trading/v1/perps/aster/orders`
+
+Request a short-lived signed **Aster perpetual futures LIMIT IOC (immediate-or-cancel)** order in one-way position mode, bounded by the owner's signed market, size, leverage (up to `200x`), and `maxDeviationBps` (default `300` bps) guardrails.
+
+On a qualified release, the Genius API returns a signed order payload valid for up to **5 seconds**. Your bot (or the official SDK/CLI) verifies the payload and submits the form directly to Aster from the bot's enrolled IPv4 address without forwarding your Genius credential or Genius signature headers.
+
+* Maximum request body size: **4 KiB**.
+* Up to **16 active order preparation windows** per credential (`operation_limit` if exceeded).
+* Requires an active EVM `perps` credential, completed Aster trade-only agent setup on the key's page, and an eligible bot IP region.
+* Enforces `guardrails.maxDeviationBps` (default `300` bps from mark price), `guardrails.perpsMaxLeverage` (up to `200x`), `guardrails.maxTradesPerHour`, and per-order / cumulative contract caps.
+
+### Request Body
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `idempotencyKey` | UUID v4 | Yes | Unique key for this order attempt. Persist before sending. |
+| `ownerWallet` | string | Yes | Lowercase authorized EVM wallet address (`0x...`). |
+| `agentAddress` | string | Yes | Lowercase public address of the enrolled trade-only Aster agent. |
+| `sourceChain` | string | Yes | EVM chain ID of the granted Genius wallet (e.g., `"8453"`). |
+| `symbol` | string | Yes | Perpetual market symbol matching `^[A-Z0-9]{2,18}USDT$` (e.g., `"BTCUSDT"`). |
+| `action` | string | Yes | `"open_long"`, `"open_short"`, `"close_long"`, or `"close_short"`. `close_*` orders set `reduceOnly=true`. |
+| `quantity` | string | Yes | Positive canonical decimal string (up to 15 integer digits, 18 fractional digits). |
+| `limitPrice` | string | Yes | Positive canonical decimal string. Must be within `maxDeviationBps` of the current mark price. |
+| `builder` | string | Yes | Fixed Genius builder address: `"0x660484b617e2acbe58a54cd78f11db421c54bc48"`. |
+| `feeRate` | string | Yes | Fixed Genius builder fee rate: `"0.0001"` (1 basis point). |
+
+### Example Request
+
+```json
+{
+  "idempotencyKey": "7d6c5b4a-3f2e-41d0-9c8b-7a6f5e4d3c2b",
+  "ownerWallet": "0x1111111111111111111111111111111111111111",
+  "agentAddress": "0x2222222222222222222222222222222222222222",
+  "sourceChain": "8453",
+  "symbol": "BTCUSDT",
+  "action": "close_long",
+  "quantity": "0.001",
+  "limitPrice": "90000",
+  "builder": "0x660484b617e2acbe58a54cd78f11db421c54bc48",
+  "feeRate": "0.0001"
+}
+```
+
+### Response `200 OK`
+
+When released, the response includes `status: "released"` and a `release` object containing the exact form to submit to Aster:
+
+```json
+{
+  "operationId": "3f4e5d6c-7b8a-4901-a2b3-c4d5e6f7a8b9",
+  "credentialId": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "released",
+  "release": {
+    "schema": "aster-futures-v3-limit-ioc-v1",
+    "operationId": "3f4e5d6c-7b8a-4901-a2b3-c4d5e6f7a8b9",
+    "credentialId": "550e8400-e29b-41d4-a716-446655440000",
+    "ownerWallet": "0x1111111111111111111111111111111111111111",
+    "agentAddress": "0x2222222222222222222222222222222222222222",
+    "environment": "prod",
+    "clientOrderId": "gns-3f4e5d6c7b8a4901",
+    "expiresAtMs": 1760000005000,
+    "method": "POST",
+    "url": "https://fapi.asterdex.com/fapi/v3/order",
+    "contentType": "application/x-www-form-urlencoded",
+    "body": "symbol=BTCUSDT&side=SELL&type=LIMIT&timeInForce=IOC&reduceOnly=true&quantity=0.001&price=90000&..."
+  }
+}
+```
+
+> **Never forward Genius headers to Aster.** Submit `release.body` to `release.url` using `Content-Type: application/x-www-form-urlencoded` and no `Signature`, `Signature-Input`, or `X-Genius-Environment` headers. The official SDK (`client.placeAsterOrder()`) handles verification, local durability checkpointing, and direct submission automatically.
+
+---
+
+## `GET /api/trading/v1/perps/aster/orders/:id`
+
+Check reconciliation state for a perpetuals order submitted under the authenticated credential.
+
+* `:id` must be a version 4 UUID with no query string.
+* An unexpired revoked credential can still read the status of its own orders.
+
+### Response `200 OK`
+
+```json
+{
+  "operationId": "3f4e5d6c-7b8a-4901-a2b3-c4d5e6f7a8b9",
+  "credentialId": "550e8400-e29b-41d4-a716-446655440000",
+  "status": "filled"
+}
+```
+
+### Perpetuals Order Reconciliation Statuses
+
+| Status | Terminal? | Meaning |
+| --- | --- | --- |
+| `pending` | No | Order submission or fill observation is still in progress. Continue polling. |
+| `released` | No | Signed order payload was issued within its short validity window. |
+| `filled` | Yes | Order filled completely on Aster. |
+| `partial` | Yes | IOC order filled partially and the remainder expired. |
+| `unfilled` | Yes | Order did not fill (or was refused before signing). |
+| `closed_unattributed` | Yes | Order can no longer execute and independent venue observation confirmed no open orders. Full requested quantity stays charged to applicable budgets; inspect the wallet directly for fills. |
+| `closed_unobserved` | Yes | Observation window elapsed without a conclusive venue read. Full requested quantity stays charged to applicable budgets; inspect the wallet directly. |
+| `qualification_required` | Yes | Venue qualification was unavailable for this order attempt. |

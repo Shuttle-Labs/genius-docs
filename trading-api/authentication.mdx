@@ -1,0 +1,468 @@
+---
+title: Authentication & Request Signing
+description: RFC 9421 HTTP Message Signatures, Content-Digest, nonces, and 2-of-2 Turnkey co-signing
+---
+
+Every bot request to the Genius Trading API is authenticated with **RFC 9421 HTTP Message Signatures** using **ECDSA over P-256 with SHA-256** (`ecdsa-p256-sha256`).
+
+API keys are never sent as bearer tokens or shared secrets. Instead, your bot holds a private P-256 key (`prime256v1` / `secp256r1`) and signs the canonical headers and body digest of each individual HTTP request.
+
+---
+
+## Required Headers
+
+### Signed `GET` requests
+(`GET /credential`, `GET /trades/:id`, `GET /trades/by-idempotency-key/:key`, `GET /perps/aster/orders/:id`)
+
+| Header | Example | Requirement |
+| --- | --- | --- |
+| `Host` | `api.example.com` | Must match the deployment's canonical public origin authority (including non-default port if present), lowercase. |
+| `X-Genius-Environment` | `prod` | Exact signing environment: `prod`, `staging`, `preprod`, or `dev`. |
+| `Signature-Input` | `genius=("@method" "@authority" "@path" "@query" "x-genius-environment");created=1760000000;expires=1760000045;nonce="...";keyid="...";alg="ecdsa-p256-sha256"` | RFC 9421 structured dictionary with label `genius`. |
+| `Signature` | `genius=:<88-char-base64>:` | RFC 9421 byte sequence containing the 64-byte IEEE-P1363 `(r || s)` ECDSA signature. |
+
+### Signed `POST` requests
+(`POST /prices`, `POST /trades`, `POST /trades/:id/cosign`, `POST /perps/aster/orders`)
+
+Include all headers above **plus**:
+
+| Header | Example | Requirement |
+| --- | --- | --- |
+| `Content-Type` | `application/json` | JSON payload. |
+| `Content-Digest` | `sha-256=:<44-char-base64>:` | RFC 9530 SHA-256 digest of the **exact raw UTF-8 JSON bytes transmitted**. Must be appended as the final covered component in `Signature-Input`. |
+
+> **Duplicate headers are rejected.** Send each signed header (`Host`, `X-Genius-Environment`, `Content-Digest`, `Signature-Input`, `Signature`) exactly once.
+
+---
+
+## Covered Components & Exact Ordering
+
+Covered components in `Signature-Input` **must appear in this exact order**:
+
+* **GET requests:**
+  ```text
+  ("@method" "@authority" "@path" "@query" "x-genius-environment")
+  ```
+* **POST requests:**
+  ```text
+  ("@method" "@authority" "@path" "@query" "x-genius-environment" "content-digest")
+  ```
+
+### Component Values
+
+| Component | Rule | Example |
+| --- | --- | --- |
+| `@method` | Uppercase HTTP method | `GET` or `POST` |
+| `@authority` | Lowercase `host` (with port if non-default) matching the deployment's public origin | `api.tradegenius.com` |
+| `@path` | Exact request path starting with `/` (no fragment `#`) | `/api/trading/v1/prices` |
+| `@query` | `?` when there is no query string, or `?key=value` if present | `?` |
+| `x-genius-environment` | Exact deployment environment string | `prod` |
+| `content-digest` | (POST only) `sha-256=:<base64(SHA-256(raw_body_bytes))>:` | `sha-256=:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=:` |
+
+---
+
+## Signature Parameters, Timestamps & Nonces
+
+Signature parameters must appear in this exact order immediately after the covered component list:
+
+```text
+;created=<unix_seconds>;expires=<unix_seconds>;nonce="<nonce>";keyid="<credential_uuid>";alg="ecdsa-p256-sha256"
+```
+
+| Parameter | Rules |
+| --- | --- |
+| `created` | Integer Unix timestamp in seconds. May be at most **5 seconds ahead** of server UTC time (`created <= now + 5`). |
+| `expires` | Integer Unix timestamp in seconds. Must satisfy `expires > now`, `expires > created`, and `expires - created <= 60`. The official SDK uses a **45-second** lifetime (`created + 45`). |
+| `nonce` | **Single-use** opaque string matching `^[a-zA-Z0-9_-]{16,128}$` (recommended: 24 cryptographically random bytes encoded as base64url). Replaying a nonce returns HTTP `401`. |
+| `keyid` | Lowercase UUID v4 credential ID assigned during key registration. |
+| `alg` | Literal `"ecdsa-p256-sha256"`. |
+
+> **Clock skew handling:** Keep your bot host synchronized with NTP. If a read (`GET`) or indicative price (`POST /prices`) receives HTTP `401` due to host clock drift, read the `Date` response header from the Genius API, adjust your signing timestamp, and retry with a fresh nonce and signature. Never automatically retry an uncertain trade write (`POST /trades` or `POST /perps/aster/orders`)—use idempotent recovery instead.
+
+---
+
+## Canonical Signature Base String
+
+The signing input is newline-delimited (`\n`, LF with no trailing newline). Every line consists of the double-quoted component name, `: `, and the component value, ending with `"@signature-params"`:
+
+### Example `GET` Signature Base
+
+```text
+"@method": GET
+"@authority": api.tradegenius.com
+"@path": /api/trading/v1/credential
+"@query": ?
+"x-genius-environment": prod
+"@signature-params": ("@method" "@authority" "@path" "@query" "x-genius-environment");created=1760000000;expires=1760000045;nonce="9fK2mP7xQ4vL1nR8wT3bY6cZ5hJ0dS2a";keyid="550e8400-e29b-41d4-a716-446655440000";alg="ecdsa-p256-sha256"
+```
+
+### Example `POST` Signature Base
+
+```text
+"@method": POST
+"@authority": api.tradegenius.com
+"@path": /api/trading/v1/prices
+"@query": ?
+"x-genius-environment": prod
+"content-digest": sha-256=:uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=:
+"@signature-params": ("@method" "@authority" "@path" "@query" "x-genius-environment" "content-digest");created=1760000000;expires=1760000045;nonce="9fK2mP7xQ4vL1nR8wT3bY6cZ5hJ0dS2a";keyid="550e8400-e29b-41d4-a716-446655440000";alg="ecdsa-p256-sha256"
+```
+
+### Signature Encoding
+
+Sign the UTF-8 bytes of the signature base string using **ECDSA with SHA-256** on curve **P-256** (`prime256v1`), encoded in **IEEE-P1363** format (raw 64-byte concatenation `r || s`, each 32 bytes big-endian—**not** ASN.1 DER).
+
+Base64-encode the 64 bytes (always 88 characters ending in `==`) and wrap in RFC 9421 colons:
+
+```text
+Signature: genius=:<88-character-base64>:
+```
+
+---
+
+## Working Examples
+
+### Node.js (Zero external dependencies, Node 24+)
+
+```ts
+import { createHash, createPrivateKey, randomBytes, sign } from "node:crypto";
+import { readFile } from "node:fs/promises";
+
+interface SignedRequestOptions {
+  origin: string;
+  environment: "prod" | "staging" | "preprod" | "dev";
+  credentialId: string;
+  privateKeyPem: string;
+  path: string;
+  body?: Record<string, unknown>;
+}
+
+export async function signedTradingRequest({
+  origin,
+  environment,
+  credentialId,
+  privateKeyPem,
+  path,
+  body,
+}: SignedRequestOptions) {
+  const url = new URL(path, origin);
+  const method = body === undefined ? "GET" : "POST";
+  const rawBody = body === undefined ? undefined : JSON.stringify(body);
+  const created = Math.floor(Date.now() / 1000);
+  const expires = created + 45;
+  const nonce = randomBytes(24).toString("base64url");
+
+  const fields: Array<[string, string]> = [
+    ["@method", method],
+    ["@authority", url.host.toLowerCase()],
+    ["@path", url.pathname],
+    ["@query", url.search || "?"],
+    ["x-genius-environment", environment],
+  ];
+
+  const headers: Record<string, string> = {
+    "x-genius-environment": environment,
+  };
+
+  if (rawBody !== undefined) {
+    const digest = `sha-256=:${createHash("sha256").update(rawBody, "utf8").digest("base64")}:`;
+    fields.push(["content-digest", digest]);
+    headers["content-digest"] = digest;
+    headers["content-type"] = "application/json";
+  }
+
+  const covered = "(" + fields.map(([name]) => `"${name}"`).join(" ") + ")";
+  const sigParams =
+    `${covered};created=${created};expires=${expires}` +
+    `;nonce="${nonce}";keyid="${credentialId}";alg="ecdsa-p256-sha256"`;
+
+  fields.push(["@signature-params", sigParams]);
+  const signatureBase = fields.map(([name, val]) => `"${name}": ${val}`).join("\n");
+
+  const key = createPrivateKey(privateKeyPem);
+  const sigBytes = sign("sha256", Buffer.from(signatureBase, "utf8"), {
+    key,
+    dsaEncoding: "ieee-p1363",
+  });
+
+  headers["signature-input"] = `genius=${sigParams}`;
+  headers["signature"] = `genius=:${sigBytes.toString("base64")}:`;
+
+  const response = await fetch(url, {
+    method,
+    headers,
+    body: rawBody,
+    redirect: "error",
+  });
+
+  const data = await response.json();
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}: ${JSON.stringify(data)}`);
+  }
+  return data;
+}
+
+// Example usage:
+const privateKeyPem = await readFile("bot.pem", "utf8");
+const credential = await signedTradingRequest({
+  origin: process.env.GENIUS_API_ORIGIN!,
+  environment: "prod",
+  credentialId: process.env.GENIUS_CREDENTIAL_ID!,
+  privateKeyPem,
+  path: "/api/trading/v1/credential",
+});
+console.log(credential);
+```
+
+### Python (`cryptography` + `requests`)
+
+Install dependencies:
+
+```bash
+pip install cryptography requests
+```
+
+```python
+import base64
+import hashlib
+import json
+import os
+import secrets
+import time
+from urllib.parse import urlparse
+
+import requests
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+
+def sign_p256_ieee_p1363(private_key, message: bytes) -> bytes:
+    der_sig = private_key.sign(message, ec.ECDSA(hashes.SHA256()))
+    r, s = utils.decode_dss_signature(der_sig)
+    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def signed_trading_request(
+    *,
+    origin: str,
+    environment: str,
+    credential_id: str,
+    private_key_path: str,
+    path: str,
+    body: dict | None = None,
+) -> dict:
+    with open(private_key_path, "rb") as f:
+        private_key = serialization.load_pem_private_key(f.read(), password=None)
+
+    url = origin.rstrip("/") + path
+    parsed = urlparse(url)
+    method = "GET" if body is None else "POST"
+    raw_body = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
+
+    created = int(time.time())
+    expires = created + 45
+    nonce = secrets.token_urlsafe(24)
+
+    fields: list[tuple[str, str]] = [
+        ("@method", method),
+        ("@authority", parsed.netloc.lower()),
+        ("@path", parsed.path),
+        ("@query", f"?{parsed.query}" if parsed.query else "?"),
+        ("x-genius-environment", environment),
+    ]
+
+    headers: dict[str, str] = {
+        "X-Genius-Environment": environment,
+    }
+
+    if raw_body is not None:
+        digest_b64 = base64.b64encode(hashlib.sha256(raw_body).digest()).decode("ascii")
+        content_digest = f"sha-256=:{digest_b64}:"
+        fields.append(("content-digest", content_digest))
+        headers["Content-Digest"] = content_digest
+        headers["Content-Type"] = "application/json"
+
+    covered = "(" + " ".join(f'"{name}"' for name, _ in fields) + ")"
+    sig_params = (
+        f'{covered};created={created};expires={expires}'
+        f';nonce="{nonce}";keyid="{credential_id}";alg="ecdsa-p256-sha256"'
+    )
+
+    fields.append(("@signature-params", sig_params))
+    signature_base = "\n".join(f'"{name}": {val}' for name, val in fields).encode("utf-8")
+
+    raw_sig = sign_p256_ieee_p1363(private_key, signature_base)
+    headers["Signature-Input"] = f"genius={sig_params}"
+    headers["Signature"] = f'genius=:{base64.b64encode(raw_sig).decode("ascii")}:'
+
+    resp = requests.request(
+        method,
+        url,
+        headers=headers,
+        data=raw_body,
+        timeout=15,
+        allow_redirects=False,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+if __name__ == "__main__":
+    result = signed_trading_request(
+        origin=os.environ["GENIUS_API_ORIGIN"],
+        environment=os.environ.get("GENIUS_ENV", "prod"),
+        credential_id=os.environ["GENIUS_CREDENTIAL_ID"],
+        private_key_path="bot.pem",
+        path="/api/trading/v1/credential",
+    )
+    print(json.dumps(result, indent=2))
+```
+
+---
+
+## Co-Signing Trade Approvals (2-of-2 Execution)
+
+Every automated swap and cross-chain bridge uses **2-of-2 co-signing**: both your bot key and Genius must approve each transaction before broadcast, so Genius cannot sign unilaterally while your bot is offline or refuses. Wallet policies enforce the 2-of-2 quorum along with allowlisted routers, spenders (or Solana programs), chains, source wallets, and expiry, while Genius's quoting and verification pipeline enforces spending caps, slippage limits, EVM and Solana swap-output beneficiary locking to your own wallet, and approved cross-chain bridge recipient rules alongside 2-of-2 transaction co-signing.
+
+When you use the official Node.js SDK (`client.executeTrade()`) or CLI (`genius-trading trade`), the client decodes and verifies every returned `unsignedTransaction` client-side (checking chain ID, action-scoped allowlisted destination and spender, fee collector recipient, gas and fee ceilings, ERC-20 approve/transfer bounds, native value bounds, and Solana fee payer, program allowlist, transfer destinations, and compute-budget bounds) or every call of a sponsored send, performs direct activity readback verification automatically when `turnkeyApiBaseUrl` is configured on `TradingClient` (or explicitly via `verifyActivity: true`), and submits the co-sign approvals automatically. If you are building a custom HTTP client, perform two signed requests and verify each step locally before signing:
+
+1. Send `POST /api/trading/v1/trades` with your trade parameters. Genius validates the route, simulates execution, applies Genius's first approval, and replies with HTTP `202 Accepted` containing `id`, `organizationId`, and `cosignSteps[]` (each step has `stepIndex`, `activityId`, `fingerprint`, and either `unsignedTransaction` or, for a [sponsored EVM trade](/trading-api/endpoints#sponsored-trades), `sponsoredSend`; a sponsored Solana step of kind `sponsored_solana` has `unsignedTransaction` and `sponsor`).
+2. For each step in `cosignSteps`, build the canonical approval JSON string using your bot's same P-256 private key (`bot.pem`):
+   ```json
+   {"type":"ACTIVITY_TYPE_APPROVE_ACTIVITY","timestampMs":"1760000000123","organizationId":"<organizationId>","parameters":{"fingerprint":"<step.fingerprint>"}}
+   ```
+   * `timestampMs` must be a 13-digit UTC epoch millisecond string matching `^[1-9][0-9]{12}$`.
+   * Sign the exact UTF-8 bytes of that JSON string with **ECDSA SHA-256 on P-256**, encoded as **ASN.1 DER** lowercase hex (note: RFC 9421 HTTP `Signature` headers use 64-byte IEEE-P1363, whereas co-sign approval `stamp` signatures use ASN.1 DER hex).
+   * Compute your bot key's **33-byte compressed SEC1 P-256 public key** in lowercase hex (`02`/`03` prefix + 32-byte X coordinate).
+   * Base64url-encode (no padding) the JSON object:
+     ```json
+     {"publicKey":"<66-char-compressed-hex>","scheme":"SIGNATURE_SCHEME_TK_API_P256","signature":"<der-ecdsa-hex>"}
+     ```
+3. Send `POST /api/trading/v1/trades/:id/cosign` (signed with RFC 9421 headers like any other `POST`) containing `{ "approvals": [{ "stepIndex", "activityId", "body", "stamp" }] }`. Genius verifies the co-signatures, completes 2-of-2 authorization, broadcasts the transaction(s), and returns the final `submitted` operation with its `txHash`. A sponsored EVM trade can instead come back `awaiting_cosign` with `txHash: null` until its hash is reported; poll `GET /trades/:id`, which asks for the hash. Repeating the co-sign (for example after a lost response) is safe: the sponsored transaction runs at most once. A sponsored Solana trade returns the sponsor's signature as `txHash` (`unknown` instead of `submitted` when the broadcast's outcome is uncertain), or `sponsorship_unavailable` when the sponsor relay refuses it before broadcasting (see [Gas Sponsorship Errors](/trading-api/errors#gas-sponsorship-errors)). Repeating its co-sign after an earlier one reached the relay returns the trade once it is sent, or `409 operation_in_doubt` until then. Read `GET /trades/:id` after any refusal before trading again.
+
+### Verifying a Sponsored Send
+
+A sponsored trade has one step of kind `sponsored_batch` whose `sponsoredSend` lists the calls of one transaction that Genius's wallet provider signs, broadcasts and pays gas for after your approval. Before approving it, check that:
+
+* `from` is your trade's `sourceWallet` (compare case-insensitively) and `caip2` is `eip155:<sourceChain>`;
+* each call's `to`, `value` and `data` pass the checks you apply to an unsigned transaction: an ERC-20 `approve` of `tokenIn` to a trusted spender within `amountIn`, a fee payment (native or ERC-20 `transfer`) to the Genius fee collector, or a call to a trusted router or bridge target; never GeniusMultiSend v1;
+* the calls come in this order: the fee payment first, of exactly the disclosed `fees.feeAmount`; then at most two approvals to one spender (an allowance reset to `0`, then the grant, of at most `amountIn` less the fee); then exactly one router or bridge call; then nothing, or one reset of that spender's allowance to `0`;
+* the calls' native values add up to at most `amountIn` for a native input (zero otherwise);
+* the sponsorship fee is disclosed (`sponsorshipFee`, the same in `fees`), is part of `fees.feeAmount` with the rest equal to `amountIn × fees.feeBps / 10000` rounded down, and is at most 10% of `amountIn` (and at most your own limit, if you set one);
+* `deadline` (Unix seconds) is in the future and at most 10 minutes away;
+* the trade asked for sponsorship: refuse a sponsored step for `"never"`, and an unsponsored one for `"always"`.
+
+With activity readback, read the activity with `POST /public/v1/query/get_activity` and require type `ACTIVITY_TYPE_ETH_SEND_TRANSACTION_V2`, the step's `fingerprint`, and `intent.ethSendTransactionIntentV2` equal to `sponsoredSend` (`from`, `caip2`, `deadline`, `gasStationNonce`, and the same calls in the same order) with `sponsor: true`. Approve with the same `ACTIVITY_TYPE_APPROVE_ACTIVITY` body as any other step.
+
+### Verifying a Sponsored Solana Transaction
+
+A sponsored Solana trade has one step of kind `sponsored_solana`. Its `unsignedTransaction` is the transaction your wallet signs; Genius's sponsor, named in `sponsor`, signs it afterwards as fee payer and broadcasts it. Before approving it, check that:
+
+* `sponsor` and the transaction's static account key 0 are Genius's sponsor for your environment (the SDK and CLI read it from the trusted targets table: dev `AQu3Jydb2yYHoZH1vfmEdeEMY4BPdcKFuqFjtzhGiUpD`, staging `ACqC9w2mNune1ZvAzdJoLvoKZ5FJWqxngbgAGxAayS8o`, prod `AdcWTm4AUKP3tEZeQr6cC6Vz5zN3o7TSve5m9nDy7w42`; preprod has none), key 1 is your `sourceWallet`, the transaction has exactly 2 signature slots and requires exactly 2 signatures from writable accounts, the sponsor's slot (the first) is all zeros, and the sponsor key appears once;
+* every instruction passes the checks of an unsponsored Solana transaction: trusted programs only, compute budget within its ceilings, no token approval or authority change, no System assign or allocate, transfers only to your own accounts or the Genius fee collector, closes only to your wallet, and collector payments within the disclosed fee. The transaction may load accounts from address lookup tables, but you cannot trust a table's contents without reading it from the chain, so treat a loaded account as unknown and refuse wherever a check needs it (a transfer's or close's destination, an account the sponsor funds, the owner, mint or token program of an account the sponsor opens); Genius keeps those accounts as static keys;
+* the sponsor appears only as: the funder (first account) of a System transfer, create or create-with-seed into one of your wallet's accounts; the payer of at most 4 associated token account creates, each of your wallet or of the fee collector (at most one), by SPL Token or Token-2022; the recipient of a System transfer from your wallet (the reclaim); or the destination of a close of your wallet's wSOL account that the sponsor opened in the same transaction (strict create, SPL Token), that no instruction names between its create and its close, authorized by your wallet, and that the sponsor does not fund;
+* the sponsor relay's own accounting holds, which the SDK applies exactly: the trade's output account (your account of `tokenOut` on a spot trade, when the sponsor opens it) is opened once, its rent is in the sponsorship fee, and the sponsor may fund it only before its create and with at most that rent; the reclaim (your transfers to the sponsor) equals the sponsor's other System debits plus 2,039,280 lamports, the 165-byte rent-exempt minimum, for each other SPL Token account it opens that is neither the fee collector's (at most one) nor closed back to it; the sponsor pays for at most 4 accounts; and the transaction is refused when the reclaim would pay back an idempotent create, or a Token-2022 account the fee does not pay for. The relay also holds the sponsor's System debits to the quote's budget, which only it sees;
+* the sponsorship fee is disclosed once (`sponsorshipFee`, the same in `fees`), is part of the total fee (with the rest equal to `amountIn × fees.feeBps / 10000` rounded down when the fee is taken from the input), is at most 10% of `amountIn` (or of the output when taken from the output) and at most your own limit;
+* the trade asked for sponsorship (refuse a sponsored step for `"never"`, and an unsponsored one for `"always"`) and does not sell native SOL.
+
+With activity readback, read the activity with `POST /public/v1/query/get_activity` and require type `ACTIVITY_TYPE_SIGN_TRANSACTION_V2`, the step's `fingerprint`, `signWith` equal to your `sourceWallet`, type `TRANSACTION_TYPE_SOLANA`, and `unsignedTransaction` equal to the step's. Approve with the same `ACTIVITY_TYPE_APPROVE_ACTIVITY` body as any other step. After the co-sign, `txHash` is the sponsor's signature: the transaction's ID on Solana.
+
+### Co-Sign Approval Helper (Node.js)
+
+```ts
+import { createPrivateKey, createPublicKey, sign } from "node:crypto";
+
+export function signTradeApproval(
+  privateKeyPem: string,
+  organizationId: string,
+  fingerprint: string,
+  timestampMs = Date.now(),
+) {
+  const key = createPrivateKey(privateKeyPem);
+  const { x, y } = createPublicKey(key).export({ format: "jwk" });
+  const xBuf = Buffer.from(x!, "base64url");
+  const yBuf = Buffer.from(y!, "base64url");
+  const publicKey = ((yBuf[31] & 1) === 1 ? "03" : "02") + xBuf.toString("hex");
+
+  const body = JSON.stringify({
+    type: "ACTIVITY_TYPE_APPROVE_ACTIVITY",
+    timestampMs: String(Math.trunc(timestampMs)),
+    organizationId,
+    parameters: { fingerprint },
+  });
+
+  const signature = sign("sha256", Buffer.from(body, "utf8"), {
+    key,
+    dsaEncoding: "der",
+  }).toString("hex");
+
+  const stamp = Buffer.from(
+    JSON.stringify({
+      publicKey,
+      scheme: "SIGNATURE_SCHEME_TK_API_P256",
+      signature,
+    }),
+    "utf8",
+  ).toString("base64url");
+
+  return { body, stamp };
+}
+```
+
+### Co-Sign Approval Helper (Python)
+
+```python
+import base64
+import json
+import time
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+
+def sign_trade_approval(
+    private_key_path: str,
+    organization_id: str,
+    fingerprint: str,
+    timestamp_ms: int | None = None,
+) -> dict[str, str]:
+    with open(private_key_path, "rb") as f:
+        private_key = serialization.load_pem_private_key(f.read(), password=None)
+
+    compressed_pub = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.X962,
+        format=serialization.PublicFormat.CompressedPoint,
+    ).hex()
+
+    body = json.dumps(
+        {
+            "type": "ACTIVITY_TYPE_APPROVE_ACTIVITY",
+            "timestampMs": str(int(timestamp_ms or time.time() * 1000)),
+            "organizationId": organization_id,
+            "parameters": {"fingerprint": fingerprint},
+        },
+        separators=(",", ":"),
+    )
+
+    der_sig_hex = private_key.sign(body.encode("utf-8"), ec.ECDSA(hashes.SHA256())).hex()
+    stamp_json = json.dumps(
+        {
+            "publicKey": compressed_pub,
+            "scheme": "SIGNATURE_SCHEME_TK_API_P256",
+            "signature": der_sig_hex,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    stamp = base64.urlsafe_b64encode(stamp_json).rstrip(b"=").decode("ascii")
+    return {"body": body, "stamp": stamp}
+```
+
+---
+
+## Common Signing Pitfalls
+
+* **Mixing up IEEE-P1363 and ASN.1 DER:** RFC 9421 HTTP `Signature` headers require **64-byte IEEE-P1363** (`r || s`, Base64-encoded), whereas 2-of-2 trade co-sign approval stamps require **ASN.1 DER** hex signatures.
+* **Re-serializing JSON after computing `Content-Digest`:** Compute `Content-Digest` on the exact UTF-8 byte buffer you pass to your HTTP client's `body` / `data` argument.
+* **Missing `?` in `@query`:** Even when a URL has no query string, `@query` must be `"?"`.
+* **Wrong `Host` / `@authority` casing or port:** Lowercase the host and include any non-default port exactly as shown in your deployment's `GENIUS_API_ORIGIN`.
+* **Reusing a nonce:** Generate a fresh random nonce for every request, including retries.
+* **Exceeding the 60-second signature window:** Keep `expires - created <= 60` and ensure your machine clock is NTP-synced (skew tolerance is 5 seconds).

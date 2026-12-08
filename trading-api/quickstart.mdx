@@ -1,0 +1,232 @@
+---
+title: Quickstart
+description: End-to-end 5-minute setup for Genius Terminal users and autonomous AI agents
+---
+
+Go from zero to your first signed Genius Trading API call in about five minutes. Pick the path that fits your workflow:
+
+* [Path 1: Existing Genius Terminal User](#path-1-existing-genius-terminal-user)
+* [Path 2: Autonomous AI Agent (Headless)](#path-2-autonomous-ai-agent-headless)
+
+---
+
+## Prerequisites
+
+* **macOS or Linux** (on Windows, use WSL and store key files inside your Linux home directory `~` so POSIX file permissions are enforced)
+* **Node.js 24** and **pnpm 11** (for the official SDK and CLI)
+* A **Genius API origin** and **signing environment** (`prod`, `staging`, `preprod`, or `dev`), shown under **Connect a bot** on each key's page in the Genius Terminal (**Account Menu → API** → the key)
+
+---
+
+## Path 1: Existing Genius Terminal User
+
+### 1. Create an API key in the Genius Terminal
+
+1. Sign in to the Genius Terminal with your Genius account.
+2. Open the **Account Menu** (person icon) and click **API** (or go directly to `/trading/api-keys/new`).
+3. Click **Create key** and complete the three steps:
+   * **Step 1 — Name, wallets and networks:** Enter a key name (for example, `Base swap bot`), choose an expiry (`24h`, `7d`, `30d`, `90d`, or a custom date and time), and select one or more Genius main wallets and networks (for example, **Base**).
+   * **Step 2 — Actions and caps:** Turn on **Spot** (and optionally **Bridge** or **Perpetuals**). Optionally add per-trade token caps or turn on **Block tokens without a cap**. Open **Advanced limits** to change slippage, the hourly trade limit, perps leverage and deviation, or allowed IPs.
+   * **Step 3 — Review and approve:** Check the permissions, click **Download key file**, check **I saved the key file**, and click **Approve**. This registers the key and sets up co-signed trading for it (both your bot's key and Genius must sign every transaction, so neither can move funds alone).
+4. The key's page opens. Copy the **Key ID**, origin and environment from **Connect a bot**.
+
+### 2. Secure the downloaded private key
+
+Move the downloaded `.pem` file into a private directory with owner-only permissions and delete the browser copy from `Downloads`:
+
+```bash
+umask 077
+mkdir -m 700 -p ~/.genius-bot
+mv ~/Downloads/<downloaded-key>.pem ~/.genius-bot/bot.pem
+chmod 600 ~/.genius-bot/bot.pem
+```
+
+### 3. Build or install the Genius Trading CLI
+
+```bash
+cd trading-api/client
+pnpm install --frozen-lockfile
+pnpm build
+export GENIUS_CLI="$PWD/dist/cli.cjs"
+```
+
+Set your deployment connection settings from **Connect a bot** on the key's page:
+
+```bash
+export GENIUS_API_ORIGIN="https://<your-genius-api-origin>"
+export GENIUS_ENV="prod"
+export GENIUS_CREDENTIAL_ID="<your-key-id>"
+```
+
+### 4. Verify your credential
+
+Run a signed read against `GET /api/trading/v1/credential`:
+
+```bash
+node "$GENIUS_CLI" credential ~/.genius-bot/bot.pem "$GENIUS_CREDENTIAL_ID"
+```
+
+A successful response prints your credential ID, status (`"registered"`), expiry, authorized wallets, actions, spending caps, and guardrails.
+
+### 5. Request an indicative price
+
+Create `price.json` to quote swapping `0.001 ETH` (`1000000000000000` wei) for USDC on Base (`8453`) with `50` bps (0.50%) slippage:
+
+```json
+{
+  "sourceWallet": "<your-authorized-evm-wallet>",
+  "sourceChain": "8453",
+  "destinationWallet": "<your-authorized-evm-wallet>",
+  "destinationChain": "8453",
+  "tokenIn": "native",
+  "tokenOut": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+  "amountIn": "1000000000000000",
+  "slippageBps": 50
+}
+```
+
+Run the signed price check:
+
+```bash
+node "$GENIUS_CLI" price ~/.genius-bot/bot.pem "$GENIUS_CREDENTIAL_ID" price.json
+```
+
+You receive an indicative quote with `amountOut`, `amountOutMin`, `feeAmount`, `feeAsset`, `feeChain`, `feeBps`, `sponsored`, and `sponsorshipFee`.
+
+By default (`"sponsorship": "when_needed"`), Genius pays the gas when the wallet cannot. A sponsored trade adds a small per-network sponsorship fee, shown in `sponsorshipFee` and included in `feeAmount`. Add `"sponsorship": "never"` to always pay gas from the wallet, or `"always"` to always have it sponsored (on Solana, orders worth at least US$2 that do not sell native SOL). See [Gas sponsorship](/trading-api/endpoints#gas-sponsorship).
+
+### 6. Execute a trade
+
+Once your wallet holds the input token (and gas, unless the trade is sponsored), create `trade.json` with a fresh UUID v4 `idempotencyKey` and optional `minAmountOut` derived from your price check:
+
+```json
+{
+  "idempotencyKey": "<new-uuid-v4>",
+  "sourceWallet": "<your-authorized-evm-wallet>",
+  "sourceChain": "8453",
+  "destinationWallet": "<your-authorized-evm-wallet>",
+  "destinationChain": "8453",
+  "tokenIn": "native",
+  "tokenOut": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+  "amountIn": "1000000000000000",
+  "slippageBps": 50,
+  "minAmountOut": "2950000"
+}
+```
+
+Run the unified `trade` command:
+
+```bash
+node "$GENIUS_CLI" trade ~/.genius-bot/bot.pem "$GENIUS_CREDENTIAL_ID" trade.json
+```
+
+The CLI submits `POST /api/trading/v1/trades`, receives the `202 awaiting_cosign` challenge, decodes and verifies every unsigned transaction locally before signing with `bot.pem`, and submits `POST /api/trading/v1/trades/:id/cosign` to broadcast the trade and return the submitted transaction hash. A sponsored trade comes back as one sponsored step, which the CLI verifies the same way. On an EVM chain its hash can take a moment to appear (`status: "awaiting_cosign"`, `txHash: null`), so follow up with `trade-status`, which asks for it; on Solana the co-sign returns the sponsor's signature as `txHash`. Add `--max-sponsorship-fee AMOUNT` (base units of the input token) to refuse a sponsorship fee above your own limit; the CLI always refuses one above 10% of `amountIn`. See the [REST API Reference](/trading-api/endpoints#post-apitradingv1trades) for EVM, Solana, bridge, and perpetuals payloads, or manual 2-step co-signing for custom HTTP clients.
+
+---
+
+## Path 2: Autonomous AI Agent (Headless)
+
+An autonomous agent can provision its own Genius account, accept Terms of Service, generate an isolated bot key, and enroll scoped trading permissions without touching a browser.
+
+### 1. Prepare a private workspace and build the CLI
+
+```bash
+cd trading-api/client
+pnpm install --frozen-lockfile
+pnpm build
+export GENIUS_CLI="$PWD/dist/cli.cjs"
+
+export GENIUS_ENV="<signing-environment>"
+export GENIUS_API_ORIGIN="https://<your-genius-api-origin>"
+# Also export the deployment's account-provisioning IDs supplied by your operator.
+
+umask 077
+mkdir -m 700 -p ~/.genius-agent
+cd ~/.genius-agent
+```
+
+### 2. Create the owner administrator key and account
+
+```bash
+node "$GENIUS_CLI" owner-keygen owner.json
+node "$GENIUS_CLI" account owner.json
+```
+
+> **Back up `owner.json` offline.** The owner key controls account administration, credential enrollment, and revocation. Keep it separate from your trading bot runtime and keep an encrypted backup of `owner.json` together with its adjacent `.enrollment` marker file.
+
+### 3. Review and accept the Genius Terms of Service
+
+Read the current Terms document and pass its exact SHA-256 digest to `accept-terms`:
+
+```bash
+node "$GENIUS_CLI" terms
+node "$GENIUS_CLI" accept-terms owner.json "<reviewed-document-sha256>"
+node "$GENIUS_CLI" wallets owner.json
+```
+
+`wallets` prints the verified Genius main wallet addresses (EVM and Solana) that can be funded and granted to bot credentials.
+
+### 4. Generate a P-256 bot key and enroll a grant
+
+Generate the bot key locally:
+
+```bash
+node "$GENIUS_CLI" bot-keygen bot.pem
+```
+
+Write `grant.json` using an eligible wallet address from `wallets`:
+
+```json
+{
+  "label": "Agent Base spot and bridge",
+  "expiresAt": "2030-01-01T00:00:00.000Z",
+  "sources": [
+    {
+      "wallet": "<authorized-evm-wallet>",
+      "chain": "8453",
+      "actions": ["spot", "bridge"],
+      "limits": [
+        { "asset": "native", "maxAmount": "10000000000000000" },
+        { "asset": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "maxAmount": "100000000" }
+      ],
+      "blockUncappedTokens": false
+    },
+    {
+      "wallet": "<authorized-evm-wallet>",
+      "chain": "42161",
+      "actions": ["spot", "bridge"],
+      "limits": []
+    }
+  ],
+  "bridgeDestinations": [],
+  "guardrails": {
+    "maxSlippageBps": 100,
+    "maxTradesPerHour": 60
+  }
+}
+```
+
+Enroll the bot credential, activate 2-of-2 automated trading, and verify the credential:
+
+```bash
+node "$GENIUS_CLI" enroll owner.json bot.pem grant.json
+node "$GENIUS_CLI" owner-activate-execution owner.json "<credential-id>"
+node "$GENIUS_CLI" list owner.json
+node "$GENIUS_CLI" credential bot.pem "<credential-id>"
+```
+
+`owner-activate-execution` verifies the 2-of-2 policy plan locally and installs your key's co-signing policies so both your bot key and Genius must approve every swap or bridge (wallet policies enforce allowlisted routers, spenders, chains, wallets, and expiry, while Genius enforces spending caps, slippage, and swap-to-own-wallet / approved bridge recipient rules). To turn automated execution off later without deleting your key history, run `owner-revoke-execution owner.json "<credential-id>"`.
+
+### 5. Isolate the bot runtime
+
+Copy **only** `bot.pem`, `GENIUS_CREDENTIAL_ID`, `GENIUS_API_ORIGIN`, and `GENIUS_ENV` to your agent's execution host. Leave `owner.json` on the trusted administrator device.
+
+From the bot host, fetch prices and execute trades using the [Node.js SDK & CLI](/trading-api/sdk-and-cli) or direct [RFC 9421 signed HTTP requests](/trading-api/authentication).
+
+---
+
+## Next Steps
+
+* Walk through every control in the terminal UI in [Managing API Keys in Genius](/trading-api/api-keys-ui).
+* Learn how to sign requests in Node.js or Python in [Authentication & Request Signing](/trading-api/authentication).
+* Review every request and response schema in [REST API Reference](/trading-api/endpoints).

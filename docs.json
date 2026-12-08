@@ -22,6 +22,20 @@
           "integration/order-lifecycle",
           "integration/go-live"
         ]
+      },
+      {
+        "group": "Trading API",
+        "pages": [
+          "trading-api/overview",
+          "trading-api/quickstart",
+          "trading-api/api-keys-ui",
+          "trading-api/authentication",
+          "trading-api/guardrails-and-limits",
+          "trading-api/endpoints",
+          "trading-api/sdk-and-cli",
+          "trading-api/mcp-server",
+          "trading-api/errors"
+        ]
       }
     ]
   },

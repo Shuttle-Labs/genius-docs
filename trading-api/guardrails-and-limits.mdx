@@ -1,0 +1,93 @@
+---
+title: Guardrails, Caps & Rate Limits
+description: Wallet scope, per-token caps, slippage/deviation ceilings, IP allowlists, and rate limits
+---
+
+Every Genius Trading API key carries an immutable, owner-signed security boundary. Any bot request that violates wallet scope, token caps, execution guardrails, regional eligibility, or rate limits is rejected before execution.
+
+---
+
+## Scope & Permissions
+
+Each credential defines:
+
+| Dimension | Rules |
+| --- | --- |
+| **Active credentials per owner** | Up to **64** active registered credentials. |
+| **Source wallet × network pairs (`sources`)** | **1–16** unique `(wallet, chain)` entries. Only verified Genius main wallets are eligible, and each wallet pairs only with chains in its address family (EVM or Solana). |
+| **Actions (`actions`)** | Non-empty subset of `["spot", "bridge", "perps"]` per source. `perps` requires an EVM source (not available on Solana). `bridge` requires at least two selected networks across `sources` and `bridgeDestinations`. |
+| **Bridge destinations (`bridgeDestinations`)** | **0–16** explicit receive-only `(wallet, chain)` entries. Any other selected `(wallet, chain)` in `sources` is also automatically allowed as a bridge destination. |
+| **Expiration (`expiresAt`)** | Future UTC timestamp with millisecond precision (`YYYY-MM-DDTHH:MM:SS.sssZ`). All new requests fail with HTTP `401` at expiry. |
+
+### Built-In Self-Custody & Execution Protections
+* **2-of-2 co-signing quorum:** Both your bot key and Genius must approve every automated swap or bridge transaction. Genius cannot sign unilaterally while your bot is offline or refuses to co-sign.
+* **Client-side transaction verification:** Before co-signing, the official SDK decodes and verifies each unsigned transaction locally (chain ID, action-scoped allowlisted routers/spenders or Solana programs, exact fee collector recipient, gas and compute-budget ceilings, ERC-20 approve/transfer bounds, native value bounds, and Solana fee payer and transfer destinations). A sponsored send gets the same checks on every call, plus its source wallet, chain, a deadline at most 10 minutes away, the order of its calls (the fee transfer of exactly the disclosed fee first, then approvals, one swap or bridge call, and at most an allowance reset), and a sponsorship fee within the cap below and the optional `maxSponsorshipFee`. A sponsored Solana transaction gets every unsponsored Solana check, plus Genius's sponsor of the environment as its fee payer with its signature still empty, the wallet as the only other signer, and the sponsor taking part only to pay for the wallet's and the fee collector's accounts and lend SOL it is paid back exactly in the same transaction. Direct activity readback verification can be enabled via `turnkeyApiBaseUrl` on `TradingClient` (enabled by default whenever `turnkeyApiBaseUrl` is configured, or explicitly via `verifyActivity: true`), failing closed on any signer, transaction type, fingerprint, or payload mismatch.
+* **Gas sponsorship:** a sponsored trade passes the same wallet policies and the same per-call checks as an unsponsored one, and the bot still approves it. On Solana the wallet policy also pins the fee payer to Genius's sponsor of the environment, and Genius's sponsor relay checks the transaction again before it signs and broadcasts it. Genius caps how much gas it sponsors; past that cap, trades that need sponsorship fail with `sponsorship_unavailable` (`limit_reached`) instead of running unsponsored. The sponsorship fee is capped at 10% of the trade (`amountIn`, or the output of a Solana trade whose fee is taken from the output): a trade whose fee would be higher is refused with `sponsorship_unavailable` (`fee_too_high`) by the API, and Genius's signer and the SDK refuse it too. A co-signed sponsored EVM trade whose outcome is still uncertain (`awaiting_cosign` with `txHash: null`) counts as an open trade and can hold back the wallet's next sponsored trade on that chain (`nonce_pending`) until Genius resolves it from the wallet provider's report or the chain; it is never expired just because time passed. See [Gas sponsorship](/trading-api/endpoints#gas-sponsorship).
+* **Wallet-policy enforcement:** Wallet policies enforce the 2-of-2 quorum, action-scoped allowlisted routers and spenders (or Solana programs), authorized chains and source wallets, and key expiration.
+* **Genius quoting & verification pipeline:** On both EVM and Solana, Genius's quoting and verification pipeline enforces spending caps, slippage limits, swap-output beneficiary locking to your own wallet, and cross-chain bridge recipient rules (funds may only be routed to your selected wallets or explicitly approved receive-only bridge destinations) alongside 2-of-2 transaction co-signing.
+
+---
+
+## Optional Per-Operation Spending Caps
+
+Per-operation token limits are configured independently on each `(wallet, chain)` entry in `sources`:
+
+* **Optional by default (`blockUncappedTokens: false`):** You can specify `0` to `32` unique token limits per source. Tokens with a cap cannot exceed `maxAmount` (in base units) on any single operation; all other tokens on that network remain uncapped.
+* **Strict allowlist mode (`blockUncappedTokens: true`):** When creating a key, turn on **Block tokens without a cap**. The default limit for any unlisted token becomes `0`—only tokens explicitly listed in `limits` can be priced or traded. Strict mode requires at least **1 explicit cap** (`1..32`) per source.
+* **Per-operation ceiling:** Each `maxAmount` bounds a single trade (`amountIn <= maxAmount`). A bot may execute repeated trades within that cap until the key expires, hits `maxTradesPerHour`, or is revoked.
+* **Asset format:** Use `"native"` for the chain's gas currency (ETH, BNB, SOL), lowercase contract addresses for ERC-20 tokens, and exact Base58 mint addresses for Solana tokens.
+
+---
+
+## Execution Guardrails
+
+Optional `guardrails` signed into the credential are enforced automatically across the Genius API and perpetuals signing infrastructure:
+
+| Field | Range | Default | Enforcement |
+| --- | --- | --- | --- |
+| `maxSlippageBps` | `1`–`5000` bps (`0.01%`–`50%` in the app) | Default when created in the app: `15%` (`1500` bps); optional in raw grants | Enforced on `POST /api/trading/v1/prices`. Requests with `slippageBps > maxSlippageBps` are refused with HTTP `403` (`outside_wallet_grant`). Note: `/prices` also enforces a global cap of `1500` bps (`15%`). |
+| `maxDeviationBps` | `1`–`5000` bps (`0.01%`–`50%` in the app) | `3%` (`300` bps) for perpetuals | Maximum allowed deviation between an Aster perpetuals order's `limitPrice` and the current mark price. Enforced during Aster activation and on every order release. |
+| `maxTradesPerHour` | `1`–`10000` trades/hr | Default when created in the app: `60` / hr (optional in raw grants) | Sliding 1-hour creation cap enforced across `POST /api/trading/v1/trades` and `POST /api/trading/v1/perps/aster/orders`. Exceeding the cap returns HTTP `429` (`rate_limited`) with a `Retry-After` header. Pre-release failures and idempotent replays are refunded so they do not consume your hourly allowance. |
+| `perpsMaxLeverage` | `1`–`200` (`1x`–`200x`) | `200x` | Maximum allowed Aster perpetuals leverage. Enforced during Aster setup and against observed wallet leverage on order release. |
+| `ipAllowlist` | `1`–`16` entries | Unrestricted (any IP) | List of allowed IPv4/IPv6 addresses or CIDR blocks (for example, `["203.0.113.10", "198.51.100.0/24"]`). Checked on every signed machine request after signature verification; requests from non-matching IPs return HTTP `403` (`outside_wallet_grant`). |
+
+> **Perpetuals volatility note:** Very tight `maxDeviationBps` thresholds protect against bad limit prices but can also block automated `close_long` / `close_short` orders during sharp market moves. Manual closes from the Genius Terminal remain available at all times.
+
+> **Perpetuals bot IPv4 requirement:** Aster order submission requires an enrolled IPv4 bot address. Connections arriving over native IPv6 cannot match an enrolled IPv4 address and are refused with `venue_authority_mismatch` before order admission.
+
+---
+
+## Regional Eligibility
+
+Regional compliance is enforced at two points:
+
+* **At API key creation:** When the account owner creates a key (`POST /credential-challenges` and `POST /credentials`), Genius checks the owner's IP region against the trading restriction list—plus the perpetuals and Robinhood restriction lists when the requested grant includes those capabilities.
+* **On every bot request:** Genius independently checks the bot's IP region on every price, swap, bridge (including Robinhood chain `4663`), and Aster perpetuals request. Requests from restricted regions are refused with `region_restricted`.
+
+---
+
+## Rate Limits & `Retry-After`
+
+The Genius Trading API enforces deterministic, fleet-wide rate limits and returns a `Retry-After` header (in seconds, derived from the remaining window TTL) on every HTTP `429` (`rate_limited`) response.
+
+| Rate Limit Bucket | Limit | Scope | Notes |
+| --- | --- | --- | --- |
+| **Verified credential (general)** | **300 req/min** | Per credential ID | Applied after cryptographic signature verification, nonce consumption, and IP allowlist checks. |
+| **Indicative `/prices` (credential)** | **2 req/s** | Per credential ID | Enforced on `POST /api/trading/v1/prices`. |
+| **Indicative `/prices` (owner)** | **5 req/s** | Across all credentials for one owner | Prevents multi-key fan-out from exceeding per-owner quoting capacity. |
+| **Failed authentication attempts** | **60 failed/min** | Per client IP | Incremented only on `401` / unknown key / invalid signature / replayed nonce—never on `429`. |
+| **Raw IP backstop** | **600 req/min** | Per client IP | Pre-authentication flood protection before credential lookup. |
+| **Hourly trade guardrail** | **`maxTradesPerHour`** | Per credential ID | Optional sliding 1-hour window on trade/perps creation (`1`–`10000`). |
+
+### Request Coalescing on `/prices`
+Identical validated `POST /api/trading/v1/prices` requests (matching owner, route, amount, slippage, and regional provider set) are **coalesced in flight and cached for 2 seconds** after rate-limit admission. Always respect `Retry-After` (exposed as `ApiError.retryAfterSeconds` in the Node.js SDK) before retrying after HTTP `429`.
+
+### Request Payload Size Limits
+
+| Endpoint | Maximum Body Size |
+| --- | --- |
+| `POST /api/trading/v1/prices` | `4 KiB` |
+| `POST /api/trading/v1/trades` | `4 KiB` |
+| `POST /api/trading/v1/perps/aster/orders` | `4 KiB` |
+| `POST /api/trading/v1/credential-challenges` (owner) | `96 KiB` |
+| `POST /api/trading/v1/credentials` (owner) | `1 KiB` |
