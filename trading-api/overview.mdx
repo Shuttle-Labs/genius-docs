@@ -1,0 +1,107 @@
+---
+title: Trading API Overview
+description: Programmatic spot swaps, cross-chain bridges, and Aster perpetuals with 2-of-2 co-signed API keys
+---
+
+The Genius Trading API lets bots, trading desks, and autonomous AI agents price and execute **spot swaps**, **cross-chain bridges**, and **Aster perpetuals orders** on Genius wallets without ever holding the account owner's login or wallet private keys.
+
+Every bot authenticates with its own P-256 cryptographic key pair and can act only inside the exact permissions, wallets, networks, optional spending caps, and risk guardrails signed once by the account owner. Automated swaps and bridges run on a **2-of-2 co-signed security model**: **both your API key and Genius must approve every trade — neither can move funds alone.**
+
+---
+
+## Two Ways to Get Started
+
+Choose the path that matches how you operate:
+
+### 1. Existing Genius Terminal User
+You already have a Genius account and want to connect a trading bot, script, or AI agent to one or more of your Genius wallets.
+* Open **Account Menu → API** in the Genius Terminal and click **Create key** for the three-step form.
+* Select wallets, networks, actions (`spot`, `bridge`, `perps`), optional per-token caps, and advanced guardrails.
+* Download the bot's private key once, sign the scope with your Genius main wallet (which automatically activates 2-of-2 co-signed execution), and connect your bot with the generated key ID and connection settings.
+* Start with the [Quickstart (Terminal User)](/trading-api/quickstart#path-1-existing-genius-terminal-user) or the full [API Keys UI walkthrough](/trading-api/api-keys-ui).
+
+### 2. Autonomous AI Agent (Headless Account)
+You are deploying an autonomous agent that creates and manages its own Genius account programmatically from macOS or Linux.
+* Generate a dedicated owner administrator key locally, create the Genius account, review and accept the Genius Terms of Service by SHA-256 digest, and inspect the verified funding addresses.
+* Generate a separate P-256 bot key, enroll a scoped trading credential, run `owner-activate-execution` to activate 2-of-2 automated trading, and hand only the bot key and credential ID to the trading runtime.
+* Keep the owner administrator key isolated for funding, credential rotation, and revocation.
+* Start with the [Quickstart (Autonomous AI Agent)](/trading-api/quickstart#path-2-autonomous-ai-agent-headless) or the [Node.js SDK & CLI guide](/trading-api/sdk-and-cli).
+
+---
+
+## Security & Permission Model
+
+The Trading API separates **account ownership** from **automated execution** so a compromised bot cannot drain arbitrary funds or escalate its own access:
+
+| Security Layer | How It Protects Your Account |
+| --- | --- |
+| **2-of-2 co-signed execution** | Both your bot key and Genius must approve every automated swap or bridge — Genius cannot sign unilaterally while your bot is offline or refuses, and your bot cannot bypass Genius's policy checks. The official SDK decodes and verifies every unsigned transaction or sponsored send client-side before co-signing, and performs direct activity readback verification automatically when `turnkeyApiBaseUrl` is configured (or explicitly via `verifyActivity: true`). |
+| **Dedicated bot key (P-256)** | Each API key is an independent ECDSA P-256 key pair generated locally. The bot signs every HTTP request using RFC 9421 HTTP Message Signatures with single-use nonces and short expiry windows (up to 60 seconds). The bot never receives your login session or wallet seed. |
+| **Immutable signed scope** | Every key binds an exact set of Genius main wallets, networks, actions, optional per-operation token caps, guardrails, and a UTC expiration timestamp. Permissions cannot be mutated in place—editing creates a new replacement key so you can cut over with zero downtime and revoke the old key immediately. |
+| **Layered wallet & route protections** | Wallet policies enforce 2-of-2 co-signing alongside allowlisted routers, spenders, chains, wallets, and key expiry. Genius's quoting and verification pipeline enforces per-operation spending caps, slippage bounds, EVM and Solana swap-output beneficiary locking to your own wallet, and approved cross-chain bridge recipient rules alongside 2-of-2 transaction co-signing. |
+| **Optional spending caps & strict mode** | Add up to 32 per-operation token caps per source wallet and network, or enable **Block tokens without a cap** (`blockUncappedTokens: true`) to enforce a strict token allowlist with a default limit of `0` for unlisted assets. |
+| **Execution guardrails** | Enforce maximum quote slippage (`maxSlippageBps`), hourly trade frequency (`maxTradesPerHour`), IP allowlists (`ipAllowlist`), and perpetuals leverage (`perpsMaxLeverage`, up to `200x`) and mark-price deviation (`maxDeviationBps`). |
+| **Instant revocation** | Revoke any API key at any time from its page in **Settings → API** or with the CLI. Revocation takes effect immediately for all new trades while preserving read-only access to historical records. |
+
+---
+
+## Supported Actions & Networks
+
+### Actions
+
+| Action | Description | Supported Network Families |
+| --- | --- | --- |
+| `spot` | Same-chain token swaps routed across Genius's supported liquidity aggregators. Outputs return to the same wallet. | EVM & Solana |
+| `bridge` | Cross-chain transfers between any two selected networks, routed across Genius's supported bridges to another selected wallet or an explicit receive-only destination. | EVM & Solana (requires at least two selected networks) |
+| `perps` | Aster perpetual futures limit immediate-or-cancel (IOC) orders (`open_long`, `open_short`, `close_long`, `close_short`) executed through a dedicated trade-only perpetuals agent. | EVM only |
+
+### Networks
+
+Use decimal EVM chain IDs or the string `"solana"` across grants, price requests, and trade requests:
+
+| Network | Chain Identifier | Family | Native Asset Keyword |
+| --- | --- | --- | --- |
+| Base | `"8453"` | EVM | `"native"` (ETH) |
+| Arbitrum | `"42161"` | EVM | `"native"` (ETH) |
+| BNB Chain | `"56"` | EVM | `"native"` (BNB) |
+| Solana | `"solana"` | Solana | `"native"` (SOL) |
+| Robinhood | `"4663"` | EVM | `"native"` (ETH) |
+
+> **Asset addressing rules**
+> * Use the literal `"native"` for a network's native gas currency (ETH, BNB, SOL).
+> * For ERC-20 tokens, use the contract address (lowercase in grants; lowercase or checksummed in price/trade requests).
+> * For Solana tokens, preserve exact Base58 mint casing. Wrapped SOL (`So11111111111111111111111111111111111111112`) is treated as a distinct token mint.
+> * Spot and bridge pricing and grants reject an EVM network's wrapped native token contract (for example, WETH on Base or Arbitrum, WBNB on BNB Chain) with `unsupported_wrapped_native`. Use `"native"` instead.
+
+---
+
+## Unified Swaps, Bridges & Perpetuals Surface
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/trading/v1/credential` | Inspect the authenticated bot key's active scope, caps, guardrails, and expiry. |
+| `POST /api/trading/v1/prices` | Fetch an indicative price for a spot swap (`sourceChain === destinationChain`) or cross-chain bridge (`sourceChain !== destinationChain`). |
+| `POST /api/trading/v1/trades` | Initiate a spot swap or cross-chain bridge automatically routed across Genius's supported aggregators and bridges. Returns `202 awaiting_cosign` with the prepared steps for your bot to co-sign (handled automatically by the SDK and CLI). |
+| `POST /api/trading/v1/trades/:id/cosign` | Submit your bot key's cryptographic co-sign approval(s) to complete 2-of-2 authorization and broadcast the trade. |
+| `GET /api/trading/v1/trades/:id` | Poll execution and settlement status for a trade by its operation ID. |
+| `GET /api/trading/v1/trades/by-idempotency-key/:key` | Recover the operation ID for a trade when the original submission response was lost. |
+| `POST /api/trading/v1/perps/aster/orders` | Request a short-lived signed Aster perpetuals order within owner-approved leverage, deviation, and contract caps. |
+| `GET /api/trading/v1/perps/aster/orders/:id` | Check reconciliation status for an Aster perpetuals order. |
+
+---
+
+## Fees, History & Transaction Origin
+
+* **Spot swaps & cross-chain bridges:** Trades executed through the Genius Trading API run on the same Genius quoting, routing, fee, and indexing infrastructure as Genius Terminal trades and use your standard Genius account fee tier automatically. Indicative responses from `POST /api/trading/v1/prices` report `feeBps`, `feeAmount`, `feeAsset`, `feeChain`, `sponsored`, and `sponsorshipFee` so your bot can evaluate net output before trading.
+* **Account history, rewards & feed:** Settled API swaps and bridges count toward your personal account history, PnL, volume, points, and referrals just like normal Terminal trades, and appear on the Social Feed. Every transaction carries its origin (`web`, `mobile`, or `api`): your private Activity history (`GET /api/activity/transactions`) includes both `origin: "api"` and `apiKeyId` (the exact API key UUID that executed the trade), while public feed views expose only `origin: "api"` and never expose private key IDs.
+* **Aster perpetuals:** Orders carry the fixed Genius builder fee of `0.0001` (1 basis point) alongside standard Aster venue fees.
+* **Network gas:** Each price and trade request chooses who pays gas with `sponsorship`: `"never"` (the wallet), `"when_needed"` (the default: Genius pays only when the wallet cannot) or `"always"` (Genius). A sponsored trade adds a flat per-network sponsorship fee in the fee token, included in `feeAmount`, reported as `sponsorshipFee` and capped at 10% of the trade. Sponsorship covers Base, BNB Chain, Arbitrum, Robinhood Chain and Solana. On Solana, Genius's sponsor (the same as the Genius app's) pays the fees and account rent of orders worth at least US$2 for US$0.25 plus the rent of the output account it opens; a trade selling native SOL is never sponsored, and the transaction ID is the sponsor's signature. When a trade needs sponsorship and it cannot be given, it fails with `sponsorship_unavailable` rather than running unsponsored. See [Gas sponsorship](/trading-api/endpoints#gas-sponsorship).
+
+---
+
+## Next Steps
+
+* Follow the [5-Minute Quickstart](/trading-api/quickstart) to make your first signed API call.
+* Connect Claude, Cursor, or another AI agent with the [MCP Server](/trading-api/mcp-server) (`genius-trading-mcp`).
+* Read [Authentication & Request Signing](/trading-api/authentication) if you are building a custom client in Python, Rust, Go, or TypeScript.
+* Explore the full [REST API Reference](/trading-api/endpoints) and [Guardrails, Caps & Rate Limits](/trading-api/guardrails-and-limits).

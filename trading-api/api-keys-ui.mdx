@@ -1,0 +1,120 @@
+---
+title: Managing API Keys
+description: Create, inspect, replace, and revoke scoped Trading API keys in Genius Terminal
+---
+
+You create, inspect, replace and revoke bot API keys in the Genius Terminal.
+
+To open them:
+* Open the **Account Menu** (person icon) → **API**, or go to `/swap?settings=tradingKeys`.
+* Each key has its own page at `/trading/api-keys/<key-id>`. The creation form is `/trading/api-keys/new`.
+
+Each account can hold up to **64 active registered API keys** at a time.
+
+---
+
+## Settings → API
+
+The **API** section shows:
+
+* **Documentation** and **Activity** links. **Activity** (`/trading/operations`) lists the swaps and bridges your keys made.
+* **Keys:** one row per active key with its name, the actions it may take (Spot, Bridge, Perpetuals), its expiry and the networks it reaches. Click a row to open the key's page.
+* **Create key:** opens the creation form.
+* **Revoked and expired:** a collapsed list of keys that can no longer trade, kept for your records.
+
+---
+
+## A Key's Page
+
+Everything about one key is on its page:
+
+* **Header:** name, status (**Active**, **Expired**, **Revoked** or **Wallet not eligible**), expiry, and the **Replace** and **Revoke** buttons.
+* **Permissions:** each wallet, then each network it reaches, with its actions and token caps. An action a network cannot run with automated trading is marked as not available there. The key's limits follow: max slippage, max price deviation, trade rate, max leverage and allowed IPs, when set.
+* **Connect a bot:** the **Key ID**, the key file name, the API origin and environment, and a ready-to-copy test request (`credential`) that prints the key's permissions when your bot host is set up.
+* **Perpetuals** (keys with `perps`): Aster setup, the key's orders, and older venue permissions.
+
+---
+
+## Creating a Key
+
+**Create key** opens a three-step form. Nothing is registered until you approve in step 3.
+
+### Step 1: Name, wallets and networks
+
+1. **Name:** 1–64 printable ASCII characters (no accents or emoji), for example `Base market maker`.
+2. **Expiry:** a preset (**24h**, **7d**, **30d**, **90d**) or **Custom** for an exact date and time in your time zone. The key stops working at that time.
+3. **Wallets:** one or more **Genius main wallets** (the wallets under **Settings → Wallets**). Imported wallets cannot be used.
+4. **Networks:** one or more supported networks (such as **Base**, **Arbitrum**, **BNB**, **Solana** and **Robinhood**). Each wallet trades only on networks of its own family (EVM or Solana). A key holds up to **16 wallet × network pairs**. A network that supports only spot with automated trading says so (**Spot only**).
+
+### Step 2: Actions and caps
+
+**Actions** apply to every selected wallet and network that supports them:
+
+* **Spot** (`spot`): swap tokens on one network. Swap outputs always return to the same wallet.
+* **Bridge** (`bridge`): move tokens between your selected wallets on different networks. Needs at least two networks. Every other selected wallet × network pair is an allowed destination, and you can add up to **16 receive-only destinations**.
+* **Perpetuals** (`perps`): trade Aster perpetuals through a trade-only agent. EVM networks only.
+
+**Spending caps** are optional:
+
+* Without caps, the key can spend any token on that network.
+* **Add token** caps one token: search your portfolio or the network's tokens, or paste a contract or mint address (the network's native coin is stored as `"native"`), then enter the most the key may spend in one trade. Up to **32 caps per wallet × network**. A cap applies to each trade; the bot can repeat trades up to that amount until the key expires or is revoked.
+* **Block tokens without a cap** (`blockUncappedTokens: true`) refuses every token you did not cap. It needs at least one cap on each selected network.
+
+> **Wrapped native tokens:** on EVM networks, cap the native coin with `"native"` rather than its wrapped contract (such as WETH or WBNB).
+
+**Advanced limits** (collapsed by default):
+
+| Setting | Range | Default | Where enforced |
+| --- | --- | --- | --- |
+| **Max slippage** (`maxSlippageBps`) | `0.01%`–`50%` (`1`–`5000` bps in the API) | `15%` (`1500` bps) | Price quotes (`POST /prices`). |
+| **Max trades** per hour (`maxTradesPerHour`) | `1`–`10000` | `60` | Sliding one-hour cap across `POST /trades` and `POST /perps/aster/orders`. |
+| **Max leverage** (`perpsMaxLeverage`, with `perps`) | `1x`–`200x` | `200x` | Perpetuals setup and order release. |
+| **Max price deviation** (`maxDeviationBps`, with `perps`) | `0.01%`–`50%` (`1`–`5000` bps in the API) | `3%` (`300` bps) | Perpetuals limit price against mark price. A tight limit can block automatic closes in fast markets; manual closes still work. |
+| **Allowed IPs** (`ipAllowlist`, optional) | `1`–`16` IPv4/IPv6 addresses or CIDR ranges | Any IP | Every signed request. |
+
+### Step 3: Review and approve
+
+Your browser generates the key pair locally, then shows:
+
+1. **Key**, **Permissions** and **Limits** exactly as your wallet will sign them.
+2. **Key file:** click **Download key file**. Genius never stores the private key and cannot show it again. Move the `.pem` file to your bot host, run `chmod 600 <key-file>.pem`, delete the downloaded copy, then check **I saved the key file**.
+3. **Approve:** your Genius main wallet signs the permissions once (no gas). The key is registered, automated trading is set up, and the key's page opens.
+
+> **If the connection drops during registration:** the form waits for the registration to be confirmed. Use **Check again** before approving again, so you never create a second key for the same file.
+
+---
+
+## Automated Trading
+
+Every swap and bridge made with an API key is **co-signed**: both your bot's key and Genius must sign the transaction, so neither can move funds alone. Your wallet's rules enforce the two signatures, the allowed routers, spenders, networks and wallets, and the key's expiry; Genius also enforces spending caps, slippage, and that swaps pay out to your own wallet and bridges only reach approved destinations.
+
+Automated trading is part of the key, not a setting:
+
+* **Approve** in step 3 installs the key's co-signing rules for its exact wallets, networks and expiry (no gas). Your bot can then call `POST /api/trading/v1/trades` and `POST /api/trading/v1/trades/:id/cosign`; the official SDK and CLI decode and check every unsigned transaction before co-signing.
+* If setup did not finish (for example a network error) or Genius publishes updated routing rules, the key's page completes it on its own while you are signed in. If that fails, the page shows why, with a **Try again** button.
+* To stop a key from trading, revoke it. Revoking also removes its co-signing rules from your wallet.
+
+Headless agents use `genius-trading owner-activate-execution` to set it up and `genius-trading owner-revoke-execution` to remove it.
+
+---
+
+## Replacing a Key (No Downtime)
+
+A key's permissions are signed by your wallet, so they cannot be edited.
+
+1. Open the key's page and click **Replace**.
+2. The form opens with the original key's settings. Change anything you need.
+3. In step 3, download the **new** key file and approve. Optionally check **Revoke `<old key name>` once this key works** to retire the old key automatically.
+4. The old key keeps working until you revoke it, so you can switch your bot over first. The new key's page offers **Revoke `<old key name>`** while the old key still works.
+
+---
+
+## Revoking a Key
+
+1. Open the key's page and click **Revoke**.
+2. Confirm in the dialog.
+3. Revocation is immediate and cannot be undone:
+   * New price, swap, bridge or perpetuals requests signed by the key are refused with HTTP `401`.
+   * Transactions already submitted on-chain can still finalize.
+   * Until it expires, a revoked key can still read its own earlier operations (`GET /trades/:id`, `GET /trades/by-idempotency-key/:key`, `GET /perps/aster/orders/:id`).
+   * The key moves to **Revoked and expired** in Settings → API.

@@ -1,0 +1,189 @@
+---
+title: Errors & Idempotent Recovery
+description: Error codes, sponsorship refusals, and idempotent trade recovery
+---
+
+All error responses from the Genius Trading API use a consistent JSON envelope with a machine-readable `code`:
+
+```json
+{
+  "error": {
+    "code": "outside_wallet_grant"
+  }
+}
+```
+
+A refused gas sponsorship also carries a `reason` (see [Gas Sponsorship Errors](#gas-sponsorship-errors)):
+
+```json
+{
+  "error": {
+    "code": "sponsorship_unavailable",
+    "reason": "limit_reached"
+  }
+}
+```
+
+When a trade submission encounters an uncertain dispatch state, the error also includes a structured `recovery` object:
+
+```json
+{
+  "error": {
+    "code": "trade_dispatch_uncertain",
+    "recovery": {
+      "operationId": "a1b2c3d4-e5f6-47a8-9b0c-1d2e3f4a5b6c",
+      "idempotencyKey": "9e8d7c6b-5a4f-4321-89ab-cdef01234567",
+      "next": "read_trade"
+    }
+  }
+}
+```
+
+---
+
+## HTTP Status Codes
+
+| Status | Meaning | Typical Action |
+| --- | --- | --- |
+| `400 Bad Request` | Malformed JSON, invalid UUID/chain/address, unexpected query string, or excluded wrapped native token. | Fix the request payload before retrying. |
+| `401 Unauthorized` | Missing, invalid, or expired RFC 9421 signature; replayed nonce; revoked or expired key; or clock skew > 5s. | Verify key ID, P-256 IEEE-P1363 signature, fresh nonce, and NTP clock sync. |
+| `403 Forbidden` | Request violates signed scope, spending cap, `maxSlippageBps`, `ipAllowlist`, current Terms of Service, or venue authority. | Check `GET /credential`, accept current Terms, or update key permissions via replacement. |
+| `404 Not Found` | Credential, operation, or idempotency-key association not visible to this key. | Verify the UUID and originating credential. For lost POST recovery, see [Idempotent Recovery](#idempotent-trade-recovery). |
+| `409 Conflict` | Idempotency key conflict, expired eligibility or grant, active order slot/window limit, or leverage/position-mode mismatch. | Inspect the specific error code below before retrying. |
+| `413 Payload Too Large` | Request body exceeds the route limit (`4 KiB` on machine routes). | Reduce request payload size. |
+| `422 Unprocessable Entity` | No executable/priceable route found for the requested parameters, or the trade needs gas sponsorship that cannot be given (`sponsorship_unavailable`). | Adjust pair, amount, or slippage and re-quote; for `sponsorship_unavailable`, see [Gas Sponsorship Errors](#gas-sponsorship-errors). |
+| `429 Too Many Requests` | Rate limit or `maxTradesPerHour` guardrail reached. | Wait at least `Retry-After` seconds before retrying. |
+| `451 Unavailable For Legal Reasons` | Owner or bot network location is in a restricted jurisdiction for this action. | Stop automated retries; regional restrictions invalidate applicable approvals. |
+| `502 Bad Gateway` | Upstream pricing provider returned an invalid response. | Retry with backoff on read/price requests. |
+| `503 Service Unavailable` | Feature paused, dependency unavailable, or uncertain dispatch. | For reads/prices, retry with backoff. For trade writes, follow the recovery protocol below—never generate a new idempotency key blindly. |
+
+---
+
+## Typed Error Codes
+
+### Authentication, Scope & Guardrails
+
+| Code | HTTP | Meaning & Resolution |
+| --- | --- | --- |
+| `unauthenticated` | `401` | Signature verification failed, nonce was reused, timestamp expired, or credential is inactive. |
+| `current_terms_required` | `403` | The account owner must review and accept the latest Genius Terms of Service (in Settings or via `accept-terms`). |
+| `outside_wallet_grant` | `403` | Wallet, chain, action, destination, token spending cap, `blockUncappedTokens`, `maxSlippageBps`, or `ipAllowlist` refused the request. |
+| `owner_unverified` | `403` | Owner session cannot verify an eligible Genius main wallet for key management. |
+| `wallet_not_authorized` | `403` | One or more wallets in the requested grant are not verified Genius main wallets for this owner. |
+| `invalid_trading_grant` | `400` | Grant structure failed validation (e.g., strict mode with zero caps, bridge with < 2 chains, out-of-range guardrails). |
+| `registered_credential_limit` | `409` | Account already has 64 active registered API keys. Revoke an unused key first. |
+| `pending_challenge_limit` | `429` | Too many pending enrollment challenges. Wait or complete an existing challenge. |
+| `credential_key_exists` | `409` | That bot public key is already registered. Generate a new P-256 key pair. |
+| `rate_limited` | `429` | Credential, owner, IP, or `maxTradesPerHour` limit exceeded. Respect the `Retry-After` header. |
+| `payload_too_large` | `413` | Request body exceeded the route size limit. |
+
+### Pricing, Swaps & Bridges
+
+| Code | HTTP | Meaning & Resolution |
+| --- | --- | --- |
+| `invalid_price_request` | `400` | Malformed input, zero amount, identical `tokenIn`/`tokenOut` on same chain, or unsupported chain/address. |
+| `unsupported_wrapped_native` | `400` | Request used an EVM chain's wrapped native contract (such as WETH or WBNB). Use `"native"` instead. |
+| `price_unavailable` | `400` / `403` / `422` / `503` | No route could be priced, route is region-restricted, or pricing backend is temporarily unavailable. |
+| `invalid_price_response` | `502` | Pricing response failed integrity validation against the requested route or amounts. |
+| `invalid_operation` | `400` | Malformed operation ID, invalid trade payload, or unexpected query string on a status route. |
+| `quote_unavailable` | `409` / `503` | No qualified executable route is available for the requested minimum output and fee ceiling. |
+| `execution_activation_required` | `409` | Automated trading is not active or has expired for this key. Open the key's page while signed in (it finishes setup on its own, or shows **Try again**), or run `owner-activate-execution`. |
+| `invalid_cosign_approval` | `403` | A co-sign approval payload or P-256 stamp failed verification against the prepared trade steps. Verify your bot key and DER stamp format. |
+| `cosign_not_prepared` | `409` | Co-sign submission arrived for a trade that does not have prepared co-sign steps. Read `GET /trades/:id` first. |
+| `cosign_incomplete` | `409` | One or more trade steps did not reach 2-of-2 approval completion. Inspect `GET /trades/:id` before retrying. |
+| `quorum_not_enforced` | `409` | The 2-of-2 co-signing guardrail could not be verified on this key's execution policy. Re-activate automated trading from the owner account. |
+| `nonce_pending` | `409` | The EVM source wallet has an unconfirmed pending transaction. Wait for confirmation before sending a new trade. For a sponsored trade, an earlier sponsored trade from the same wallet on the same chain is still in flight (for example `awaiting_cosign` with `txHash: null` after co-signing; it settles on its own once its outcome is known), or was prepared within about the last two minutes and still awaits its co-sign (it stops holding the wallet once its `deadline` has passed). |
+| `insufficient_balance` | `409` | The source wallet lacks sufficient token or native gas balance for the requested trade. |
+| `simulation_failed` | `409` | Pre-broadcast simulation reverted for the quoted route. Re-quote or adjust slippage/amount. |
+| `blockhash_expired` | `409` | The Solana transaction blockhash expired before signing completed. Submit a fresh trade. |
+| `operation_expired` | `409` | The execution quote or co-sign window expired before broadcast completed. Inspect `GET /trades/:id` before creating a new trade. A co-sign of a trade that was sent before it expired returns that trade instead. |
+| `operation_in_doubt` | `409` | The trade's transaction may already have been sent, so Genius cannot refuse or repeat it: for a sponsored Solana trade, an earlier or concurrent co-sign of it reached the sponsor relay. Do not send a new trade; poll `GET /trades/:id` until it is `submitted`, `unknown`, `succeeded`, `failed` or `expired`. |
+| `operation_not_found` | `404` | No trade or idempotency-key association was visible to this credential at read time. |
+| `operation_idempotency_conflict` | `409` | The same `idempotencyKey` was reused with a different trade intent or parameters. |
+| `eligibility_expired` | `409` | Bot regional eligibility expired before dispatch completed. Retry from an eligible bot IP. |
+| `region_restricted` | `403` / `451` | Trading or this action is restricted in the owner's location (at key creation) or the bot's location (on a trade request). |
+| `provider_excluded` | `403` | Available liquidity route is excluded under applicable regional provider rules. |
+| `feature_unavailable` | `503` | Trading for this product is temporarily paused; the request was refused before execution. |
+| `trade_dispatch_unavailable` | `503` | This attempt could not dispatch the trade. Look up the saved idempotency key before deciding whether to replay. |
+| `trade_dispatch_uncertain` | `503` | The trade may have been dispatched. Always read `recovery.operationId` before taking any further action. |
+| `dependency_unavailable` | `503` | A required downstream service was temporarily unreachable. |
+
+### Gas Sponsorship Errors
+
+| Code | HTTP | Meaning & Resolution |
+| --- | --- | --- |
+| `sponsorship_unavailable` | `422`, `429` | The trade needs gas sponsorship (`sponsorship: "always"`, or `"when_needed"` with a wallet that cannot pay the gas) and Genius cannot sponsor it. Nothing was executed and Genius did not fall back to an unsponsored trade. `reason` says why. `429` only with `relay_busy`, which carries `Retry-After`. |
+
+| `reason` | Meaning & Resolution |
+| --- | --- |
+| `unsupported_chain` | The source chain is not sponsored (an EVM chain without sponsorship). Send `"never"` or `"when_needed"` and fund the wallet's gas. |
+| `limit_reached` | Genius's sponsorship budget is used up for now. Retry later, or fund the wallet's gas and send `"never"`. |
+| `wallet_delegation` | The wallet's EIP-7702 delegation is not one Genius can sponsor through. Use `"never"` with a funded wallet. |
+| `fee_unpriceable` | The sponsorship fee could not be priced in the fee token. Use another input token, or `"never"` with a funded wallet. |
+| `fee_too_high` | The sponsorship fee would be more than 10% of the trade (of `amountIn`, or of a Solana trade's output when its fee is taken from the output; the fee is flat per network, so this happens on small trades). Trade a larger amount, or fund the wallet's gas and send `"never"`. |
+| `below_minimum` | Solana: the order is worth less than US$2, the smallest order Genius sponsors. Trade a larger amount, or fund the wallet's SOL and send `"never"`. |
+| `native_input` | Solana: the trade sells native SOL, which is never sponsored; it pays its own fees from the SOL it sells (refused under `"always"`, and under `"when_needed"` when the wallet holds the SOL it sells but not the fees). Keep SOL for the fees on top of `amountIn` and send `"never"` or `"when_needed"`. |
+| `sponsor_unavailable` | Solana: Genius's sponsor cannot sponsor right now (sponsorship paused, its balance low, or network priority fees above its ceiling). Retry later, or fund the wallet's SOL and send `"never"`. |
+| `relay_busy` | Solana, from `POST /trades/:id/cosign` with HTTP `429`: Genius's sponsor relay is already handling a sponsored transaction of this wallet, or has seen too many recent attempts. Wait `Retry-After` seconds and read the trade (`GET /trades/:id`), then send a new trade. |
+| Other codes | Solana, from `POST /trades/:id/cosign`: the sponsor relay refused the co-signed transaction before broadcasting it, and `reason` is its refusal code (for example `transaction_rejected` when the transaction would fail, or `quote_expired` when its blockhash expired). Read the trade (`GET /trades/:id`), then send a new trade. |
+
+Nothing executes after a `sponsorship_unavailable`. A refusal from `POST /trades` while the trade is being quoted (`unsupported_chain`, `fee_unpriceable`, `fee_too_high`, `below_minimum`, `native_input`, `sponsor_unavailable`) also expires the operation and returns its `maxTradesPerHour` slot; a refusal while the sponsored send is prepared (`limit_reached`, `wallet_delegation`) keeps the slot used. A refusal from the Solana sponsor relay after co-signing (`relay_busy` or its own code) means that co-sign broadcast nothing: the operation becomes `expired` once its blockhash has expired and the chain shows it never landed. Genius gives these refusals only to the first co-sign that reaches the relay; a repeated or concurrent co-sign of the same trade gets the trade once it is sent, or `409 operation_in_doubt`. After any of them, read the trade (`GET /trades/:id`) before trading again. To try again with a different `sponsorship` or a funded wallet, send a new trade with a fresh `idempotencyKey`.
+
+### Aster Perpetuals
+
+| Code | HTTP | Meaning & Resolution |
+| --- | --- | --- |
+| `invalid_order_parameters` | `400` | Check the market's allowed order size, quantity step increment, price tick, and `maxDeviationBps`. |
+| `venue_authority_mismatch` | `403` | Request did not arrive from the bot's enrolled IPv4 address (native IPv6 is rejected), or the Aster agent/wallet/scope does not match active enrollment. |
+| `venue_qualification_required` | `409` | Aster trade-only agent enrollment or shared-position authorization is missing or incomplete on the key's page (**Perpetuals**). |
+| `perps_unavailable` | `409` | Perpetuals opening is disabled; permitted reduce-only closes still require an active grant and eligibility. |
+| `aster_trading_window_closed` | `409` | The grant's trading cutoff window has passed (within the observation margin before expiry). Stop submitting new orders. |
+| `operation_limit` | `409` | The credential already has 16 active order preparation windows. Wait for existing windows to resolve. |
+| `venue_open_orders` / `order_slot_busy` | `409` | An existing order or slot is still active. Poll `GET /perps/aster/orders/:id` to reconcile first. |
+| `venue_position_mode` / `venue_leverage_limit` | `409` | Wallet position mode or observed leverage exceeds the signed `perpsMaxLeverage` authorization. |
+| `venue_market_unavailable` | `409` | Selected perpetuals market is currently unavailable on Aster. |
+
+---
+
+## Idempotent Trade Recovery
+
+**Golden rule:** Always generate and durably save your `idempotencyKey` and complete request JSON **before** sending `POST /api/trading/v1/trades`. Never generate a fresh `idempotencyKey` until you have confirmed the earlier attempt did not execute—a fresh key requests a **second economic trade**.
+
+### `read_trade` vs. `replay_same_request`
+
+When `POST /trades` returns HTTP `503` with a `recovery` block—or when the Node.js SDK throws `TradeResponseUnavailable`—follow `recovery.next` strictly:
+
+| `recovery.next` | Meaning | Exact Action |
+| --- | --- | --- |
+| **`read_trade`** | Genius identified an existing operation (`recovery.operationId` is present) that may already be signing, submitted, or settled. | Call `GET /api/trading/v1/trades/<operationId>` (CLI: `trade-status`, SDK: `client.getTrade(operationId)`). Do **not** blindly resend `POST /trades`. Inspect the returned `status`, `txHash`, and `intent`. |
+| **`replay_same_request`** | The submission did not return a reliable receipt and no `operationId` was returned (`operationId` is `null`), or dispatch failed before confirmation. An earlier attempt with the same key could still have reached execution. | **First** call `GET /api/trading/v1/trades/by-idempotency-key/<idempotencyKey>` (CLI: `trade-id-by-key`, SDK: `client.findTradeByIdempotencyKey(key)`) to check whether an operation was created. Only if lookup confirms no trade was executed—and you still intend to execute—replay the **exact same request body and `idempotencyKey`** under the **same credential** with a fresh RFC 9421 nonce. |
+
+### Step-by-Step Recovery Flow
+
+1. **Lost response or timeout on `POST /trades` (no `operationId`):**
+   ```bash
+   genius-trading trade-id-by-key bot.pem "<credential-id>" "<saved-idempotency-key>"
+   ```
+   * **`200 OK`:** Use the returned `operationId` and proceed to Step 2.
+   * **Typed `404` (`operation_not_found`):** No association was visible at read time. Because an in-flight POST may still finish writing, back off briefly and check again or treat as unresolved before choosing whether to replay the exact same request.
+   * **Untyped `404` or `5xx`:** Gives no information about whether the trade succeeded. Keep the saved request and retry the read with backoff.
+   * **`401` / `403`:** Check your credential status and current Terms of Service. If the credential expired, inspect the operation from the owner account under **Settings → API → Activity** or via `owner-operations`.
+
+2. **Inspect the original operation:**
+   ```bash
+   genius-trading trade-status bot.pem "<credential-id>" "<operation-id>"
+   ```
+   * Verify that the returned `intent` matches your saved request.
+   * **`submitted` (with `txHash`):** Monitor settlement via `GET /trades/:id` until `succeeded`, `failed`, or `refunded`.
+   * **`succeeded`:** Complete—do not replay.
+   * **`awaiting_cosign`:** Phase 1 succeeded and Phase 2 co-signing has not completed yet. If the quote has not expired (`expiresAt`), complete co-signing via `POST /trades/:id/cosign` (or wait for expiry and inspect before placing a new trade). A sponsored trade also stays `awaiting_cosign` with `txHash: null` after co-signing while its transaction's outcome is uncertain, until the wallet provider reports its hash or the chain proves it never ran. Genius keeps following it in the background (and `GET /trades/:id` also asks for the hash); it is not expired just because time passed or the wallet provider reported a failure the chain does not confirm. Co-signing it again is safe: the sponsored transaction runs at most once.
+   * **`authorized`, `claimed`, or `unknown`:** Status reads only observe; if `txHash` is present, monitor on-chain settlement. If `recovery.reason` reported `eligibility_expired`, confirm the bot's regional eligibility before explicitly resuming the same request with its original key.
+
+### Aster Perpetuals Recovery
+
+* The official SDK and CLI write local submission checkpoints to `GENIUS_TRADING_STATE_DIR` (default `~/.local/state/genius-trading/aster-orders`) before posting a signed order form to Aster. **Never delete checkpoints on restart**, and share a durable directory across processes using the same credential.
+* **Never resend an ambiguous Aster venue submission.** If `placeAsterOrder` returns `outcome: "unknown"` or `"previously_attempted"`, poll `GET /api/trading/v1/perps/aster/orders/:id` until it reaches a terminal state (`filled`, `partial`, `unfilled`, `closed_unattributed`, or `closed_unobserved`).
+* If the original `POST /perps/aster/orders` response was lost before you received an `operationId`, recover it from the owner device using your saved `idempotencyKey`:
+  ```bash
+  genius-trading owner-aster-order owner.json "<credential-id>" idempotency-key "<saved-idempotency-key>"
+  ```
