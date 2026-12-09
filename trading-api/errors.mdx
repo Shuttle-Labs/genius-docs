@@ -162,7 +162,7 @@ When `POST /trades` returns HTTP `503` with a `recovery` block—or when the Nod
 
 1. **Lost response or timeout on `POST /trades` (no `operationId`):**
    ```bash
-   node "$GENIUS_CLI" trade-id-by-key bot.pem "<credential-id>" "<saved-idempotency-key>"
+   genius-trading trade-id-by-key bot.pem "<credential-id>" "<saved-idempotency-key>"
    ```
    * **`200 OK`:** Use the returned `operationId` and proceed to Step 2.
    * **Typed `404` (`operation_not_found`):** No association was visible at read time. Because an in-flight POST may still finish writing, back off briefly and check again or treat as unresolved before choosing whether to replay the exact same request.
@@ -171,7 +171,7 @@ When `POST /trades` returns HTTP `503` with a `recovery` block—or when the Nod
 
 2. **Inspect the original operation:**
    ```bash
-   node "$GENIUS_CLI" trade-status bot.pem "<credential-id>" "<operation-id>"
+   genius-trading trade-status bot.pem "<credential-id>" "<operation-id>"
    ```
    * Verify that the returned `intent` matches your saved request.
    * **`submitted` (with `txHash`):** Monitor settlement via `GET /trades/:id` until `succeeded`, `failed`, or `refunded`.
@@ -185,5 +185,5 @@ When `POST /trades` returns HTTP `503` with a `recovery` block—or when the Nod
 * **Never resend an ambiguous Aster venue submission.** If `placeAsterOrder` returns `outcome: "unknown"` or `"previously_attempted"`, poll `GET /api/trading/v1/perps/aster/orders/:id` until it reaches a terminal state (`filled`, `partial`, `unfilled`, `closed_unattributed`, or `closed_unobserved`).
 * If the original `POST /perps/aster/orders` response was lost before you received an `operationId`, recover it from the owner device using your saved `idempotencyKey`:
   ```bash
-  node "$GENIUS_CLI" owner-aster-order owner.json "<credential-id>" idempotency-key "<saved-idempotency-key>"
+  genius-trading owner-aster-order owner.json "<credential-id>" idempotency-key "<saved-idempotency-key>"
   ```

@@ -1,39 +1,50 @@
 ---
 title: Node.js SDK & CLI
-description: Official @shuttle-labs/genius-trading-client SDK and genius-trading CLI
+description: Official @tradegenius/trading-client SDK and genius-trading CLI
 ---
 
-The official Node.js package (`@shuttle-labs/genius-trading-client`) provides:
+The official Node.js package (`@tradegenius/trading-client`) provides:
 * A **TypeScript / ESM SDK** (`TradingClient`, `OwnerOperationsClient`) with automatic RFC 9421 signing, transparent **2-of-2 trade co-signing**, server-clock synchronization, typed Zod response validation, and safe Aster order submission checkpointing.
-* A **command-line interface** (`genius-trading` / `dist/cli.cjs`) for headless account provisioning, key management, 1-command 2-of-2 automated trading activation, pricing, trade execution, and perpetuals orders.
-* A **zero-dependency MCP server** (`genius-trading-mcp` / `dist/mcp.cjs` and `@shuttle-labs/genius-trading-client/mcp`) so AI agents can trade using a scoped bot key over stdio JSON-RPC 2.0. See [MCP Server for AI Agents](/trading-api/mcp-server).
+* A **command-line interface** (`genius-trading` / `npx -y -p @tradegenius/trading-client@0.1.0-beta.1 genius-trading`) for headless account provisioning, key management, 1-command 2-of-2 automated trading activation, pricing, trade execution, and perpetuals orders.
+* A **zero-dependency MCP server** (`genius-trading-mcp` / `@tradegenius/trading-client/mcp`) so AI agents can trade using a scoped bot key over stdio JSON-RPC 2.0. See [MCP Server for AI Agents](/trading-api/mcp-server).
 
 ---
 
 ## Installation & Requirements
 
-* **Runtime:** Node.js 24+ and pnpm 11+
+* **Runtime:** Node.js 24+
 * **OS:** macOS or Linux (on Windows, run inside WSL and store keys under `~` so POSIX `0600` permissions are enforced)
 
-### Build from source
+### Install from npm
+
+Because `genius-trading` loads private keys (`owner.json` or `bot.pem`), pin an **exact reviewed version** (or track `@beta` only in disposable evaluation environments).
+
+For the `genius-trading` CLI commands below, install globally:
+
+```bash
+npm install -g @tradegenius/trading-client@0.1.0-beta.1
+```
+
+Or run one-off CLI commands with `npx`:
+
+```bash
+npx -y -p @tradegenius/trading-client@0.1.0-beta.1 genius-trading --help
+```
+
+For the TypeScript / ESM (and Node 24 CommonJS `require`) SDK in a Node.js project (include `@types/node` in `devDependencies` for strict TypeScript checking):
+
+```bash
+npm install --save-exact @tradegenius/trading-client@0.1.0-beta.1
+```
+
+### Build a local tarball from source (maintainers)
+
+Writes a verified `.tgz` into `trading-api/client/dist-public/`:
 
 ```bash
 cd trading-api/client
 pnpm install --frozen-lockfile
-pnpm build
-export GENIUS_CLI="$PWD/dist/cli.cjs"
-```
-
-### Install the SDK into an external project
-
-Pack a tarball containing the compiled ESM SDK, TypeScript declarations, and the `genius-trading` binary:
-
-```bash
-cd trading-api/client
-pnpm build
-pnpm pack
-# Then in your bot project:
-npm install /path/to/shuttle-labs-genius-trading-client-*.tgz
+pnpm run pack:public
 ```
 
 ---
@@ -59,20 +70,20 @@ mkdir -m 700 -p ~/.genius-agent
 cd ~/.genius-agent
 
 # 1. Generate a deployment-bound secp256k1 owner administrator key
-node "$GENIUS_CLI" owner-keygen owner.json
+genius-trading owner-keygen owner.json
 
 # 2. Create or recover the Genius account
-node "$GENIUS_CLI" account owner.json
+genius-trading account owner.json
 
 # 3. Read the current Terms of Service and accept by exact SHA-256 digest
-node "$GENIUS_CLI" terms
-node "$GENIUS_CLI" accept-terms owner.json "<reviewed-document-sha256>"
+genius-trading terms
+genius-trading accept-terms owner.json "<reviewed-document-sha256>"
 
 # 4. Print verified funding and grantable wallet addresses
-node "$GENIUS_CLI" wallets owner.json
+genius-trading wallets owner.json
 ```
 
-> **Interrupted signup recovery (exit status `2`):** If `account` is interrupted after saving its local enrollment intent, stop automatic retries and run `node "$GENIUS_CLI" account owner.json` once with the **original `owner.json` and adjacent `.enrollment` file**. Keep both files backed up offline and separate from the bot host.
+> **Interrupted signup recovery (exit status `2`):** If `account` is interrupted after saving its local enrollment intent, stop automatic retries and run `genius-trading account owner.json` once with the **original `owner.json` and adjacent `.enrollment` file**. Keep both files backed up offline and separate from the bot host.
 
 ---
 
@@ -82,23 +93,23 @@ Generate an independent P-256 bot key and enroll a signed scope:
 
 ```bash
 # 1. Generate P-256 private key (PKCS#8 PEM) and print compressed public key
-node "$GENIUS_CLI" bot-keygen bot.pem
+genius-trading bot-keygen bot.pem
 
 # 2. Enroll grant.json using owner.json
-node "$GENIUS_CLI" enroll owner.json bot.pem grant.json
+genius-trading enroll owner.json bot.pem grant.json
 
 # 3. Activate 2-of-2 automated trading for this credential
-node "$GENIUS_CLI" owner-activate-execution owner.json "<credential-id>"
+genius-trading owner-activate-execution owner.json "<credential-id>"
 
 # 4. Inspect all registered credentials and availability
-node "$GENIUS_CLI" list owner.json
+genius-trading list owner.json
 
 # 5. Verify the bot key directly via RFC 9421 signed GET /credential
-node "$GENIUS_CLI" credential bot.pem "<credential-id>"
+genius-trading credential bot.pem "<credential-id>"
 
 # 6. Remove co-signed trading from a key (headless) or revoke the key
-node "$GENIUS_CLI" owner-revoke-execution owner.json "<credential-id>"
-node "$GENIUS_CLI" revoke owner.json "<prior-credential-id>"
+genius-trading owner-revoke-execution owner.json "<credential-id>"
+genius-trading revoke owner.json "<prior-credential-id>"
 ```
 
 `list` prints `termsCurrent` along with each credential's stored `status` (`registered` or `revoked`) and live `availability` (`available`, `expired`, `wallet_ineligible`, or `revoked`).
@@ -113,41 +124,41 @@ Machine commands require only `GENIUS_API_ORIGIN`, `GENIUS_ENV`, `bot.pem`, and 
 
 ```bash
 # Fetch an indicative spot swap or cross-chain bridge price
-node "$GENIUS_CLI" price bot.pem "<credential-id>" price.json
+genius-trading price bot.pem "<credential-id>" price.json
 
 # Execute an EVM or Solana swap or bridge (automatically completes 2-of-2 co-signing) and poll its status
-node "$GENIUS_CLI" trade bot.pem "<credential-id>" trade.json
-node "$GENIUS_CLI" trade-status bot.pem "<credential-id>" "<operation-id>"
+genius-trading trade bot.pem "<credential-id>" trade.json
+genius-trading trade-status bot.pem "<credential-id>" "<operation-id>"
 
 # Choose who pays gas for one price or trade (overrides the file's "sponsorship" field)
-node "$GENIUS_CLI" price bot.pem "<credential-id>" price.json --sponsorship always
-node "$GENIUS_CLI" trade bot.pem "<credential-id>" trade.json --sponsorship never
+genius-trading price bot.pem "<credential-id>" price.json --sponsorship always
+genius-trading trade bot.pem "<credential-id>" trade.json --sponsorship never
 
 # Refuse a sponsored trade whose sponsorship fee is above 200000 base units of the fee asset
-node "$GENIUS_CLI" trade bot.pem "<credential-id>" trade.json --max-sponsorship-fee 200000
+genius-trading trade bot.pem "<credential-id>" trade.json --max-sponsorship-fee 200000
 
 # Recover an operation ID from a saved idempotency key after a lost response
-node "$GENIUS_CLI" trade-id-by-key bot.pem "<credential-id>" "<saved-idempotency-key>"
+genius-trading trade-id-by-key bot.pem "<credential-id>" "<saved-idempotency-key>"
 
 # Place an Aster perpetuals LIMIT IOC order and poll reconciliation status
-node "$GENIUS_CLI" aster-order bot.pem "<credential-id>" aster-order.json
-node "$GENIUS_CLI" aster-order-status bot.pem "<credential-id>" "<operation-id>"
+genius-trading aster-order bot.pem "<credential-id>" aster-order.json
+genius-trading aster-order-status bot.pem "<credential-id>" "<operation-id>"
 ```
 
 ### Owner History & Inspection Commands
 
 ```bash
 # Paginated chronological trade history (up to 64 records per page, newest first)
-node "$GENIUS_CLI" owner-operations owner.json --history
-node "$GENIUS_CLI" owner-operations owner.json --history "<nextCursor>"
-node "$GENIUS_CLI" owner-operation owner.json "<operation-id>"
+genius-trading owner-operations owner.json --history
+genius-trading owner-operations owner.json --history "<nextCursor>"
+genius-trading owner-operation owner.json "<operation-id>"
 
 # Aster perpetuals enrollment status and order history (up to 25 orders per page)
-node "$GENIUS_CLI" owner-aster-enrollment-info owner.json "<credential-id>" "<lowercase-wallet>" 8453
-node "$GENIUS_CLI" owner-aster-status owner.json "<credential-id>" "<lowercase-wallet>" 8453
-node "$GENIUS_CLI" owner-aster-orders owner.json "<credential-id>" --open
-node "$GENIUS_CLI" owner-aster-order owner.json "<credential-id>" idempotency-key "<idempotency-key>"
-node "$GENIUS_CLI" owner-aster-order owner.json "<credential-id>" operation-id "<operation-id>"
+genius-trading owner-aster-enrollment-info owner.json "<credential-id>" "<lowercase-wallet>" 8453
+genius-trading owner-aster-status owner.json "<credential-id>" "<lowercase-wallet>" 8453
+genius-trading owner-aster-orders owner.json "<credential-id>" --open
+genius-trading owner-aster-order owner.json "<credential-id>" idempotency-key "<idempotency-key>"
+genius-trading owner-aster-order owner.json "<credential-id>" operation-id "<operation-id>"
 ```
 
 ---
@@ -161,7 +172,7 @@ import {
   ApiError,
   TradeResponseUnavailable,
   TradingClient,
-} from "@shuttle-labs/genius-trading-client";
+} from "@tradegenius/trading-client";
 
 const client = new TradingClient({
   origin: process.env.GENIUS_API_ORIGIN!,

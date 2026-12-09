@@ -13,7 +13,7 @@ Go from zero to your first signed Genius Trading API call in about five minutes.
 ## Prerequisites
 
 * **macOS or Linux** (on Windows, use WSL and store key files inside your Linux home directory `~` so POSIX file permissions are enforced)
-* **Node.js 24** and **pnpm 11** (for the official SDK and CLI)
+* **Node.js 24+** (for the official SDK and CLI)
 * A **Genius API origin** and **signing environment** (`prod`, `staging`, `preprod`, or `dev`), shown under **Connect a bot** on each key's page in the Genius Terminal (**Account Menu → API** → the key)
 
 ---
@@ -41,13 +41,12 @@ mv ~/Downloads/<downloaded-key>.pem ~/.genius-bot/bot.pem
 chmod 600 ~/.genius-bot/bot.pem
 ```
 
-### 3. Build or install the Genius Trading CLI
+### 3. Install the Genius Trading CLI
+
+Pin an exact reviewed version on hosts holding trading or owner private keys:
 
 ```bash
-cd trading-api/client
-pnpm install --frozen-lockfile
-pnpm build
-export GENIUS_CLI="$PWD/dist/cli.cjs"
+npm install -g @tradegenius/trading-client@0.1.0-beta.1
 ```
 
 Set your deployment connection settings from **Connect a bot** on the key's page:
@@ -63,7 +62,7 @@ export GENIUS_CREDENTIAL_ID="<your-key-id>"
 Run a signed read against `GET /api/trading/v1/credential`:
 
 ```bash
-node "$GENIUS_CLI" credential ~/.genius-bot/bot.pem "$GENIUS_CREDENTIAL_ID"
+genius-trading credential ~/.genius-bot/bot.pem "$GENIUS_CREDENTIAL_ID"
 ```
 
 A successful response prints your credential ID, status (`"registered"`), expiry, authorized wallets, actions, spending caps, and guardrails.
@@ -88,7 +87,7 @@ Create `price.json` to quote swapping `0.001 ETH` (`1000000000000000` wei) for U
 Run the signed price check:
 
 ```bash
-node "$GENIUS_CLI" price ~/.genius-bot/bot.pem "$GENIUS_CREDENTIAL_ID" price.json
+genius-trading price ~/.genius-bot/bot.pem "$GENIUS_CREDENTIAL_ID" price.json
 ```
 
 You receive an indicative quote with `amountOut`, `amountOutMin`, `feeAmount`, `feeAsset`, `feeChain`, `feeBps`, `sponsored`, and `sponsorshipFee`.
@@ -117,7 +116,7 @@ Once your wallet holds the input token (and gas, unless the trade is sponsored),
 Run the unified `trade` command:
 
 ```bash
-node "$GENIUS_CLI" trade ~/.genius-bot/bot.pem "$GENIUS_CREDENTIAL_ID" trade.json
+genius-trading trade ~/.genius-bot/bot.pem "$GENIUS_CREDENTIAL_ID" trade.json
 ```
 
 The CLI submits `POST /api/trading/v1/trades`, receives the `202 awaiting_cosign` challenge, decodes and verifies every unsigned transaction locally before signing with `bot.pem`, and submits `POST /api/trading/v1/trades/:id/cosign` to broadcast the trade and return the submitted transaction hash. A sponsored trade comes back as one sponsored step, which the CLI verifies the same way. On an EVM chain its hash can take a moment to appear (`status: "awaiting_cosign"`, `txHash: null`), so follow up with `trade-status`, which asks for it; on Solana the co-sign returns the sponsor's signature as `txHash`. Add `--max-sponsorship-fee AMOUNT` (base units of the input token) to refuse a sponsorship fee above your own limit; the CLI always refuses one above 10% of `amountIn`. See the [REST API Reference](/trading-api/endpoints#post-apitradingv1trades) for EVM, Solana, bridge, and perpetuals payloads, or manual 2-step co-signing for custom HTTP clients.
@@ -128,13 +127,10 @@ The CLI submits `POST /api/trading/v1/trades`, receives the `202 awaiting_cosign
 
 An autonomous agent can provision its own Genius account, accept Terms of Service, generate an isolated bot key, and enroll scoped trading permissions without touching a browser.
 
-### 1. Prepare a private workspace and build the CLI
+### 1. Prepare a private workspace and install the CLI
 
 ```bash
-cd trading-api/client
-pnpm install --frozen-lockfile
-pnpm build
-export GENIUS_CLI="$PWD/dist/cli.cjs"
+npm install -g @tradegenius/trading-client@0.1.0-beta.1
 
 export GENIUS_ENV="<signing-environment>"
 export GENIUS_API_ORIGIN="https://<your-genius-api-origin>"
@@ -148,8 +144,8 @@ cd ~/.genius-agent
 ### 2. Create the owner administrator key and account
 
 ```bash
-node "$GENIUS_CLI" owner-keygen owner.json
-node "$GENIUS_CLI" account owner.json
+genius-trading owner-keygen owner.json
+genius-trading account owner.json
 ```
 
 > **Back up `owner.json` offline.** The owner key controls account administration, credential enrollment, and revocation. Keep it separate from your trading bot runtime and keep an encrypted backup of `owner.json` together with its adjacent `.enrollment` marker file.
@@ -159,9 +155,9 @@ node "$GENIUS_CLI" account owner.json
 Read the current Terms document and pass its exact SHA-256 digest to `accept-terms`:
 
 ```bash
-node "$GENIUS_CLI" terms
-node "$GENIUS_CLI" accept-terms owner.json "<reviewed-document-sha256>"
-node "$GENIUS_CLI" wallets owner.json
+genius-trading terms
+genius-trading accept-terms owner.json "<reviewed-document-sha256>"
+genius-trading wallets owner.json
 ```
 
 `wallets` prints the verified Genius main wallet addresses (EVM and Solana) that can be funded and granted to bot credentials.
@@ -171,7 +167,7 @@ node "$GENIUS_CLI" wallets owner.json
 Generate the bot key locally:
 
 ```bash
-node "$GENIUS_CLI" bot-keygen bot.pem
+genius-trading bot-keygen bot.pem
 ```
 
 Write `grant.json` using an eligible wallet address from `wallets`:
@@ -209,10 +205,10 @@ Write `grant.json` using an eligible wallet address from `wallets`:
 Enroll the bot credential, activate 2-of-2 automated trading, and verify the credential:
 
 ```bash
-node "$GENIUS_CLI" enroll owner.json bot.pem grant.json
-node "$GENIUS_CLI" owner-activate-execution owner.json "<credential-id>"
-node "$GENIUS_CLI" list owner.json
-node "$GENIUS_CLI" credential bot.pem "<credential-id>"
+genius-trading enroll owner.json bot.pem grant.json
+genius-trading owner-activate-execution owner.json "<credential-id>"
+genius-trading list owner.json
+genius-trading credential bot.pem "<credential-id>"
 ```
 
 `owner-activate-execution` verifies the 2-of-2 policy plan locally and installs your key's co-signing policies so both your bot key and Genius must approve every swap or bridge (wallet policies enforce allowlisted routers, spenders, chains, wallets, and expiry, while Genius enforces spending caps, slippage, and swap-to-own-wallet / approved bridge recipient rules). To turn automated execution off later without deleting your key history, run `owner-revoke-execution owner.json "<credential-id>"`.

@@ -3,7 +3,7 @@ title: MCP Server for AI Agents
 description: Zero-dependency stdio JSON-RPC 2.0 MCP server (genius-trading-mcp) for AI agents
 ---
 
-`@shuttle-labs/genius-trading-client` includes a zero-dependency **Model Context Protocol (MCP)** server (`genius-trading-mcp`) over stdio JSON-RPC 2.0 (`2025-03-26` and `2024-11-05`). AI agents (Claude Desktop, Claude Code, Cursor, Antigravity, or custom MCP hosts) can price swaps and bridges, execute 2-of-2 co-signed trades, place Aster perpetuals orders, and recover interrupted submissions strictly within a single scoped Trading API key.
+`@tradegenius/trading-client` includes a zero-dependency **Model Context Protocol (MCP)** server (`genius-trading-mcp`) over stdio JSON-RPC 2.0 (`2025-03-26` and `2024-11-05`). AI agents (Claude Desktop, Claude Code, Cursor, Antigravity, or custom MCP hosts) can price swaps and bridges, execute 2-of-2 co-signed trades, place Aster perpetuals orders, and recover interrupted submissions strictly within a single scoped Trading API key.
 
 ---
 
@@ -16,17 +16,19 @@ description: Zero-dependency stdio JSON-RPC 2.0 MCP server (genius-trading-mcp) 
 
 ---
 
-## Build & Configure
+## Install & Configure
 
-Build the bundled CLI/MCP binaries once:
+Because `genius-trading-mcp` loads a live bot private key (`GENIUS_TRADING_KEY_FILE`), pin an **exact reviewed version** (or run from a lockfile-pinned project install) rather than floating `@beta` on every launch:
 
 ```bash
-cd trading-api/client
-pnpm install --frozen-lockfile
-pnpm build
+npx -y -p @tradegenius/trading-client@0.1.0-beta.1 genius-trading-mcp
 ```
 
-This produces `dist/mcp.cjs` (also exposed as the `genius-trading-mcp` binary) and `dist/mcp.mjs` (`@shuttle-labs/genius-trading-client/mcp` programmatic export).
+Or install the package into a project to pin it in your lockfile and use the programmatic `@tradegenius/trading-client/mcp` export:
+
+```bash
+npm install --save-exact @tradegenius/trading-client@0.1.0-beta.1
+```
 
 ### Environment Variables
 
@@ -42,14 +44,14 @@ Pass `maxSponsorshipFee` per trade on `genius_execute_trade` in base units of th
 
 ### MCP Client Configuration Example
 
-Add `genius-trading` to your MCP client config (Claude Desktop, Cursor, Antigravity, or Claude Code `mcpServers`):
+Add `genius-trading` to your MCP client config (Claude Desktop, Cursor, Antigravity, or Claude Code `mcpServers`), pinning an exact reviewed package version:
 
 ```json
 {
   "mcpServers": {
     "genius-trading": {
-      "command": "node",
-      "args": ["/absolute/path/to/trading-api/client/dist/mcp.cjs"],
+      "command": "npx",
+      "args": ["-y", "-p", "@tradegenius/trading-client@0.1.0-beta.1", "genius-trading-mcp"],
       "env": {
         "GENIUS_API_ORIGIN": "https://dev-api.tradegenius.com",
         "GENIUS_ENV": "dev",
